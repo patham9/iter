@@ -246,6 +246,9 @@ _PIN_VISIBLE = _PIN_PANEL
 _PIN_RESIZING = False
 _PIN_ROWS_CACHE = (None, None)
 _PIN_ANSI_PAIRS = {}
+_PIN_SELECTING = False               # dragging in pinned panel to select text
+_PIN_SEL_START = None                # (pin_row, display_col)
+_PIN_SEL_END = None
 _PIN_PAIR_NEXT = len(_PALETTE) + 1 if "_PALETTE" in globals() else 10
 
 _PALETTE = {
@@ -672,11 +675,51 @@ def _paste_from_clipboard():
     except Exception:
         return None
 
+def _col_to_idx(text, col):
+    """Map a display column to a character index in text."""
+    w = 0
+    for i, ch in enumerate(text):
+        if w >= col:
+            return i
+        w += _cw(ch)
+    return len(text)
+
+
+def _pin_sel_bounds():
+    if _PIN_SEL_START is None or _PIN_SEL_END is None or _PIN_SEL_START == _PIN_SEL_END:
+        return None
+    return tuple(sorted([_PIN_SEL_START, _PIN_SEL_END]))
+
+
+def _pin_row_span(r, text, bounds):
+    """Character span (i, j) of row r covered by the panel selection, or None."""
+    (r1, c1), (r2, c2) = bounds
+    if r < r1 or r > r2:
+        return None
+    i = _col_to_idx(text, c1 if r == r1 else 0)
+    j = _col_to_idx(text, c2 + 1 if r == r2 else 10 ** 6)
+    return (i, j) if j > i else None
+
+
+def _pin_sel_text(width):
+    bounds = _pin_sel_bounds()
+    if not bounds:
+        return ""
+    lines = _pin_rows(width)
+    out = []
+    for r in range(bounds[0][0], min(bounds[1][0], len(lines) - 1) + 1):
+        text = "".join(seg[0] for seg in lines[r])
+        span = _pin_row_span(r, text, bounds)
+        out.append(text[span[0]:span[1]].rstrip() if span else "")
+    return "\n".join(out).strip("\n")
+
+
 def _handle_mouse():
     """Wheel scrolls the pane under the pointer; click/drag the log scrollbar."""
     global _SCROLL, _PIN_SCROLL, _LOG_DRAGGING, _COMPOSER, _CURSOR
     global _SELECTING, _SEL_START, _SEL_END, _EXPANDED
     global _PIN_RESIZING, _PIN_DESIRED_WIDTH
+    global _PIN_SELECTING, _PIN_SEL_START, _PIN_SEL_END
     try:
         _id, x, y, _z, buttons = curses.getmouse()
     except curses.error:
@@ -732,6 +775,27 @@ def _handle_mouse():
     if released:
         _LOG_DRAGGING = False
 
+
+    # Left-drag in the pinned panel: select text (panel-local coordinates).
+    if layout:
+        _p_top = 6
+        _p_height = max(0, bottom - _p_top + 1)
+        _p_lines = len(_pin_rows(max(6, layout[3] - 1)))
+        _p_scroll = min(_PIN_SCROLL, max(0, _p_lines - _p_height))
+        in_pin = _p_top <= y <= bottom and x >= layout[2]
+        if pressed and in_pin and not _PIN_SELECTING:
+            _PIN_SELECTING = True
+            _PIN_SEL_START = (_p_scroll + y - _p_top, x - layout[2])
+            _PIN_SEL_END = _PIN_SEL_START
+            _SEL_START, _SEL_END = None, None
+        elif _PIN_SELECTING and not released:
+            _cy = max(_p_top, min(bottom, y))
+            _cx = max(layout[2], min(layout[2] + layout[3] - 1, x))
+            _PIN_SEL_END = (_p_scroll + _cy - _p_top, _cx - layout[2])
+        if released and _PIN_SELECTING:
+            _PIN_SELECTING = False
+        if pressed and not in_pin and not _PIN_SELECTING:
+            _PIN_SEL_START, _PIN_SEL_END = None, None
 
     # Left-click in log area: start text selection (character-level).
     in_log = (top <= y <= bottom and 22 <= x < left_width - 1
@@ -796,6 +860,12 @@ def _handle_mouse():
             text = text.strip("")
             _COMPOSER = _COMPOSER[:_CURSOR] + text + _COMPOSER[_CURSOR:]
             _CURSOR += len(text)
+    elif right_clicked and over_panel and _pin_sel_bounds():
+        sel = _pin_sel_text(max(6, layout[3] - 1))
+        if sel:
+            _copy_to_clipboard(sel)
+        _PIN_SEL_START, _PIN_SEL_END = None, None
+        _PIN_SELECTING = False
     elif right_clicked and top <= y <= bottom:
         sel = _sel_text()
         if sel:
@@ -912,16 +982,60 @@ def _sel_text():
     return "\n".join(text_parts)
 
 
-def _copy_to_clipboard(text):
-    """Write *text* to the system clipboard via tkinter."""
+_CLIP_PROC = None
+_CLIP_HOLDER = r"""
+import sys, tkinter
+text = sys.stdin.read()
+root = tkinter.Tk()
+root.withdraw()
+root.clipboard_clear()
+root.clipboard_append(text)
+root.update()
+def check():
+    # Exit once another app has taken over the clipboard.
     try:
-        import tkinter
-        root = tkinter.Tk()
-        root.withdraw()
-        root.clipboard_clear()
-        root.clipboard_append(text)
-        root.update()
-        root.destroy()
+        if root.clipboard_get() != text:
+            root.destroy(); return
+    except Exception:
+        root.destroy(); return
+    root.after(500, check)
+root.after(500, check)
+root.mainloop()
+"""
+
+
+def _copy_to_clipboard(text):
+    """Write *text* to the system clipboard.
+
+    X11/XWayland clipboards are owned by a live window: a short-lived Tk root
+    loses the content as soon as it is destroyed, so paste only worked once /
+    inside the same app.  Hand the text to a detached holder process that keeps
+    ownership until some other program copies something new.
+    """
+    global _CLIP_PROC
+    import shutil, subprocess, sys
+    try:
+        if _CLIP_PROC is not None and _CLIP_PROC.poll() is None:
+            _CLIP_PROC.terminate()
+    except Exception:
+        pass
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--input"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode(), timeout=2,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except Exception:
+                pass
+    try:
+        _CLIP_PROC = subprocess.Popen([sys.executable, "-c", _CLIP_HOLDER],
+                                      stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL,
+                                      start_new_session=True)
+        _CLIP_PROC.stdin.write(text.encode())
+        _CLIP_PROC.stdin.close()
     except Exception:
         pass
 
@@ -1054,6 +1168,15 @@ def _render():
                 _put(content_top + i, x, body, _sgr_attr(fg, bg, bold, fallback),
                      max(0, right_width - (x - right_x)))
                 x += sum(_cw(ch) for ch in body)
+        _pb = _pin_sel_bounds()
+        if _pb:
+            for i, segments in enumerate(lines[pin_scroll:pin_scroll + content_height]):
+                _pt = "".join(seg[0] for seg in segments)
+                _sp = _pin_row_span(pin_scroll + i, _pt, _pb)
+                if _sp:
+                    _px = right_x + sum(_cw(ch) for ch in _pt[:_sp[0]])
+                    _put(content_top + i, _px, _pt[_sp[0]:_sp[1]], _attr("blue") | curses.A_REVERSE,
+                         max(1, right_width - (_px - right_x)))
         if max_pin_scroll:
             progress = f"{pin_scroll + 1}-{min(len(lines), pin_scroll + content_height)}/{len(lines)}"
             _put(bottom, max(right_x, limit - len(progress) - 1), progress, _attr("yellow"))
