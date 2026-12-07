@@ -613,22 +613,20 @@ def _init_curses():
         _SCREEN.keypad(True)
         _SCREEN.nodelay(True)
         try:
-            mouse_events = (getattr(curses, "BUTTON4_PRESSED", 0) |
-                            getattr(curses, "BUTTON5_PRESSED", 0) |
-                            curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED |
-                            curses.BUTTON1_CLICKED |
-                            getattr(curses, "BUTTON1_MOVED", 0) |
-                            getattr(curses, "BUTTON3_CLICKED", 0) |
-                            getattr(curses, "REPORT_MOUSE_POSITION", 0))
-            curses.mousemask(mouse_events)
-            curses.mouseinterval(0)
+            # Mouse reports are decoded in _read_sgr_mouse(), not by ncurses:
+            # ncurses 6.4 drops the button state of SGR events that arrive
+            # <~10 ms apart, so a fast drag's release arrived as plain motion
+            # and slider/scrollbar/selection drags never ended.  mousemask(0)
+            # leaves the report unparsed; keypad still yields KEY_MOUSE for
+            # the kmous prefix and the rest is read verbatim.
+            curses.mousemask(0)
             # Explicitly enable button-event tracking ([?1002h) so the
             # terminal reports mouse position continuously while a button is
             # held — not only on press/release.  GNOME Terminal and many
             # others need this even when curses.mousemask includes
             # REPORT_MOUSE_POSITION.
             try:
-                sys.stdout.write('\x1b[?1002h')
+                sys.stdout.write('\x1b[?1002h\x1b[?1006h')
                 if _HOVER_ENABLED:
                     # All-motion tracking, written once at init.  Safe only
                     # because _input_loop drains and coalesces motion events.
@@ -676,7 +674,7 @@ def _restore_terminal():
         _SHUTDOWN = True
         _ACTIVE = False
         try:
-            sys.stdout.write('\x1b[?1003l\x1b[?1002l')
+            sys.stdout.write('\x1b[?1006l\x1b[?1003l\x1b[?1002l')
             sys.stdout.flush()
             _SCREEN.keypad(False)
             curses.nocbreak()
@@ -722,6 +720,119 @@ def _update_hover(x, y):
     return changed
 
 
+def _mouse_getch(deadline):
+    """Next character of a mouse report, or None on timeout/non-text."""
+    while True:
+        try:
+            ch = _SCREEN.get_wch()
+        except curses.error:
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(0.001)
+            continue
+        return ch if isinstance(ch, str) else None
+
+
+def _sgr_prefix_follows():
+    """After a raw ESC: consume "[<" if an SGR mouse report follows.
+
+    Covers terminfo entries whose kmous does not match the SGR prefix; any
+    other bytes are pushed back so ordinary escape keys still work.
+    """
+    got = []
+    deadline = time.monotonic() + 0.01
+    for want in "[<":
+        ch = _mouse_getch(deadline)
+        if ch is None:
+            break
+        got.append(ch)
+        if ch != want:
+            break
+    if got == ["[", "<"]:
+        return True
+    for ch in reversed(got):
+        try:
+            curses.unget_wch(ch)
+        except curses.error:
+            pass
+    return False
+
+
+def _read_sgr_mouse():
+    """Read the rest of an SGR report ("b;x;yM" / "b;x;ym") after KEY_MOUSE.
+
+    Returns a curses.getmouse()-style tuple (id, x, y, z, bstate) with exact
+    press/release/motion bits, or None if the report is malformed.  Motion
+    reporting "no button held" while a drag is active is turned into a
+    release, so a release lost by the terminal still ends the drag.
+    """
+    buf = ""
+    end = ""
+    deadline = time.monotonic() + 0.05
+    # Terminfo entries with kmous=\E[M (screen/tmux) leave the "<" of the
+    # SGR report in the stream; X10-only terminals send 3 raw bytes.
+    first = _mouse_getch(deadline)
+    if first is None:
+        return None
+    if first == "<":
+        first = ""
+    elif not first.isdigit():
+        rest = [_mouse_getch(deadline) for _ in range(2)]
+        if None in rest:
+            return None
+        cb, cx, cy = ord(first) - 32, ord(rest[0]) - 33, ord(rest[1]) - 33
+        motion = getattr(curses, "REPORT_MOUSE_POSITION", 0)
+        if cb & 64:
+            name = "BUTTON5_PRESSED" if cb & 1 else "BUTTON4_PRESSED"
+            return (0, cx, cy, 0, getattr(curses, name, 0))
+        if cb & 32:
+            return (0, cx, cy, 0, motion)
+        if (cb & 3) == 3:
+            return (0, cx, cy, 0, curses.BUTTON1_RELEASED)
+        return (0, cx, cy, 0, curses.BUTTON1_PRESSED if (cb & 3) == 0 else 0)
+    buf = first
+    while len(buf) < 24:
+        try:
+            ch = _SCREEN.get_wch()
+        except curses.error:
+            if time.monotonic() > deadline:
+                return None
+            time.sleep(0.001)
+            continue
+        if not isinstance(ch, str):
+            return None
+        if ch in "Mm":
+            end = ch
+            break
+        buf += ch
+    if not end:
+        return None
+    try:
+        b, x, y = (int(part) for part in buf.split(";"))
+    except ValueError:
+        return None
+    x, y = x - 1, y - 1
+    motion = getattr(curses, "REPORT_MOUSE_POSITION", 0)
+    if b & 64:
+        if end == "m":
+            return None
+        name = "BUTTON5_PRESSED" if b & 1 else "BUTTON4_PRESSED"
+        return (0, x, y, 0, getattr(curses, name, 0))
+    if b & 32:
+        dragging = _SELECTING or _PIN_SELECTING or _LOG_DRAGGING or _PIN_RESIZING or _SLIDER_DRAG
+        if (b & 3) == 3 and dragging:
+            return (0, x, y, 0, curses.BUTTON1_RELEASED)
+        return (0, x, y, 0, motion)
+    button = b & 3
+    if button == 0:
+        bit = curses.BUTTON1_PRESSED if end == "M" else curses.BUTTON1_RELEASED
+    elif button == 2:
+        bit = getattr(curses, "BUTTON3_CLICKED", 0) if end == "m" else 0
+    else:
+        bit = 0
+    return (0, x, y, 0, bit)
+
+
 def _input_loop():
     """Nonblocking keyboard reader: survives long LLM/tool network requests.
 
@@ -746,10 +857,11 @@ def _input_loop():
                     break
                 busy = True
                 try:
+                    if key == "\x1b" and _sgr_prefix_follows():
+                        key = curses.KEY_MOUSE
                     if key == curses.KEY_MOUSE:
-                        try:
-                            event = curses.getmouse()
-                        except curses.error:
+                        event = _read_sgr_mouse()
+                        if event is None:
                             continue
                         if _is_hover_event(event[4]):
                             hover_pos = (event[1], event[2])
@@ -885,11 +997,8 @@ def _handle_mouse(event=None):
 
     if wheel_up or wheel_down:
         step = _MOUSE_SCROLL_LINES if wheel_up else -_MOUSE_SCROLL_LINES
-        if over_panel:
-            for row, spec in _active_sliders(bottom):
-                if y == row:
-                    _set_var(spec[0], _get_var(spec[0]) + (spec[4] if wheel_up else -spec[4]))
-                    return
+        if over_panel and any(y == row for row, _spec in _active_sliders(bottom)):
+            return  # sliders ignore the wheel (drag/click only)
         if over_panel:
             pin_height = max(0, bottom - _slider_rows() - 6 + 1)
             pin_total = len(_pin_rows(max(6, layout[3] - 1)))
