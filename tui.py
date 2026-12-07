@@ -50,7 +50,6 @@ _PIN_MAX_CHARS = max(1000, int(os.getenv("ITER_PIN_CHARS", "20000")))
 _TTY = sys.stdin.isatty() and sys.stdout.isatty()
 _TUI_REQUESTED = os.getenv("ITER_TUI", "1") != "0" and _TTY and os.getenv("TERM", "") not in ("", "dumb")
 _COLOR = "NO_COLOR" not in os.environ and ((sys.stdout.isatty() and os.getenv("TERM", "") != "dumb") or os.getenv("FORCE_COLOR") == "1")
-_ASCII = os.getenv("ITER_ASCII", "0") == "1"
 
 _ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)?|[PX^_][\s\S]*?\x1b\\|\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|.)")
 _SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
@@ -131,13 +130,6 @@ def _clip(value, maximum):
     return value
 
 
-
-def _clip_split(text):
-    """Split text at the clip marker. Return (main, marker) or (text, None)."""
-    idx = text.find(" … [display clipped")
-    if idx < 0:
-        return text, None
-    return text[:idx], text[idx:]
 
 def _disp_width(text):
     """Return the display width of text (accounting for wide chars)."""
@@ -226,6 +218,27 @@ _SCREEN = None
 _INPUT_THREAD = None
 _ACTIVE = False
 _MODEL = ""
+# Model dropdown (top-left MODEL label). TUI_MODELS env overrides, comma-separated.
+_MODEL_CHOICES = [m.strip() for m in os.getenv("TUI_MODELS", "anthropic/claude-opus-5.5,anthropic/claude-sonnet-5.5,z-ai/glm-5.2,z-ai/glm-5.3,openai/gpt-5").split(",") if m.strip()][:5]
+_MODEL_MENU = False
+
+
+def _model_menu_enabled():
+    """Model menu only if the host __main__ exists and exposes MODEL (like sliders)."""
+    main = sys.modules.get("__main__")
+    return main is not None and hasattr(main, "MODEL")
+
+
+def _model_options():
+    return list(_MODEL_CHOICES)
+
+
+def _set_model(name):
+    global _MODEL
+    main = sys.modules.get("__main__")
+    if main is not None and hasattr(main, "MODEL"):
+        main.MODEL = name
+    _MODEL = name
 _SESSION = ""
 _PHASE = "READY"
 _PHASE_START = 0.0
@@ -257,22 +270,25 @@ _PIN_ANSI_PAIRS = {}
 _PIN_SELECTING = False               # dragging in pinned panel to select text
 _PIN_SEL_START = None                # (pin_row, display_col)
 _PIN_SEL_END = None
-_PIN_PAIR_NEXT = len(_PALETTE) + 1 if "_PALETTE" in globals() else 10
 
 _PALETTE = {
     "cyan": (51, 6),       # bright aqua
     "green": (120, 2),     # mint
     "pink": (213, 5),      # hot magenta
     "violet": (141, 5),    # lavender
+    "fadeviolet": (103, 5),  # muted lavender (slider fill)
     "blue": (81, 4),      # electric blue
     "yellow": (220, 3),    # amber
     "red": (203, 1),       # coral
     "muted": (245, 7),     # steel grey
+    "grey": (245, 7),      # steel grey
+    "light": (255, 15),    # white (slider labels)
     "white": (255, 7),
 }
+_PIN_PAIR_NEXT = len(_PALETTE) + 1
 _ANSI_COLORS = {
     "cyan": "96", "green": "92", "pink": "95", "violet": "95",
-    "blue": "94", "yellow": "93", "red": "91", "muted": "90", "white": "97"
+    "blue": "94", "yellow": "93", "red": "91", "muted": "90", "grey": "37", "light": "97", "white": "97", "fadeviolet": "35"
 }
 
 
@@ -418,6 +434,55 @@ def _pin_layout(limit):
     return border, border + 1, border + 3, side - 1
 
 
+_DELAY_MIN, _DELAY_MAX = 1, 30
+# Panel-bottom sliders, top to bottom: (main-program variable, label, min, max, step, unit).
+_SLIDERS = (
+    ("MAX_FAST_STEPS", "STEPS ", 5, 50, 5, ""),
+    ("SLOW_STEP_DELAY", "DELAY ", _DELAY_MIN, _DELAY_MAX, 1, "s"),
+)
+_SLIDER_DRAG = None  # variable name of the slider being dragged, or None
+
+
+def _get_var(name):
+    """Current integer value of a main-program (iter.py) variable, or None."""
+    main = sys.modules.get("__main__")
+    try:
+        return int(getattr(main, name))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _set_var(name, value):
+    main = sys.modules.get("__main__")
+    if main is None or not hasattr(main, name):
+        return
+    for var, _label, lo, hi, step, _unit in _SLIDERS:
+        if var == name:
+            value = lo + round((int(value) - lo) / step) * step
+            setattr(main, name, max(lo, min(hi, value)))
+            return
+
+
+def _active_sliders(bottom):
+    """[(row, spec)] for sliders whose variable exists in the main program."""
+    active = [spec for spec in _SLIDERS if _get_var(spec[0]) is not None]
+    return [(bottom - (len(active) - 1 - i), spec) for i, spec in enumerate(active)]
+
+
+def _slider_rows():
+    """Rows reserved for sliders (+1 divider); 0 when the main program has none."""
+    n = sum(1 for spec in _SLIDERS if _get_var(spec[0]) is not None)
+    return n + 1 if n else 0
+
+
+def _delay_bar_geometry(right_x, right_width):
+    """Return (bar_x, bar_width) of a slider bar (all sliders share it)."""
+    label_w = max(len(spec[1]) for spec in _SLIDERS)
+    bar_x = right_x + label_w
+    bar_w = max(3, right_width - label_w - len(" 30s") - 1)
+    return bar_x, bar_w
+
+
 def _pin_rows(width):
     """Wrap pinned text while preserving safe inline ANSI SGR color styles.
 
@@ -537,12 +602,6 @@ def clear_pin():
     pin("", "PINNED")
 
 
-def _paint_line(y, bg, foreground="white"):
-    h, w = _SCREEN.getmaxyx()
-    if 0 <= y < h:
-        _put(y, 0, " " * (w - 1), _attr(bg))
-
-
 def _init_curses():
     global _SCREEN, _ACTIVE, _INPUT_THREAD
     if not _TUI_REQUESTED or curses is None:
@@ -649,7 +708,7 @@ def _is_hover_event(buttons):
     motion = getattr(curses, "REPORT_MOUSE_POSITION", 0)
     if not motion or buttons & ~motion:
         return False
-    return not (_SELECTING or _PIN_SELECTING or _LOG_DRAGGING or _PIN_RESIZING)
+    return not (_SELECTING or _PIN_SELECTING or _LOG_DRAGGING or _PIN_RESIZING or _SLIDER_DRAG)
 
 
 def _update_hover(x, y):
@@ -789,6 +848,21 @@ def _handle_mouse(event=None):
     height, width = _SCREEN.getmaxyx()
     if height < 9 or width < 38:
         return
+    global _MODEL_MENU
+    _m_click = bool(buttons & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED))
+    if not _model_menu_enabled():
+        _MODEL_MENU = False
+    if _MODEL_MENU and _m_click:
+        opts = _model_options()
+        idx = y - 3
+        if 0 <= idx < len(opts) and 2 <= x <= 2 + max(len(o) for o in opts) + 6:
+            _set_model(opts[idx])
+            _rows_append((_time_label(), "SYSTEM", f"Model → {getattr(sys.modules.get('__main__'), 'MODEL', '?')}", "cyan", False, 0, None))
+        _MODEL_MENU = False
+        return
+    if _m_click and y == 1 and 2 <= x < 2 + 7 + len(_MODEL) + 2 and _model_menu_enabled():
+        _MODEL_MENU = True
+        return
     limit = min(width - 1, _MAX_WIDTH)
     layout = _pin_layout(limit)
     left_width = layout[0] if layout else limit
@@ -812,11 +886,35 @@ def _handle_mouse(event=None):
     if wheel_up or wheel_down:
         step = _MOUSE_SCROLL_LINES if wheel_up else -_MOUSE_SCROLL_LINES
         if over_panel:
-            pin_height = max(0, bottom - 6 + 1)
+            for row, spec in _active_sliders(bottom):
+                if y == row:
+                    _set_var(spec[0], _get_var(spec[0]) + (spec[4] if wheel_up else -spec[4]))
+                    return
+        if over_panel:
+            pin_height = max(0, bottom - _slider_rows() - 6 + 1)
             pin_total = len(_pin_rows(max(6, layout[3] - 1)))
             _PIN_SCROLL = max(0, min(max(0, pin_total - pin_height), _PIN_SCROLL + step))
         else:
             _SCROLL = max(0, min(log_max, _SCROLL + step))
+        return
+
+    global _SLIDER_DRAG
+    _d_pressed = bool(buttons & curses.BUTTON1_PRESSED)
+    _d_clicked = bool(buttons & curses.BUTTON1_CLICKED)
+    _d_released = bool(buttons & curses.BUTTON1_RELEASED)
+    target = None
+    if _SLIDER_DRAG:
+        target = next((spec for spec in _SLIDERS if spec[0] == _SLIDER_DRAG), None)
+    elif layout and x >= layout[2] and (_d_pressed or _d_clicked or _d_released):
+        target = next((spec for row, spec in _active_sliders(bottom) if row == y), None)
+    if target is not None:
+        if _get_var(target[0]) is not None and layout:
+            bar_x, bar_w = _delay_bar_geometry(layout[2], layout[3])
+            pos = max(0, min(bar_w - 1, x - bar_x))
+            lo, hi = target[2], target[3]
+            _set_var(target[0], lo + round(pos * (hi - lo) / max(1, bar_w - 1)))
+        still = _d_pressed or (_SLIDER_DRAG and not _d_released and not _d_clicked)
+        _SLIDER_DRAG = target[0] if still else None
         return
 
     on_bar = x == left_width - 1 and top <= y <= bottom
@@ -850,17 +948,18 @@ def _handle_mouse(event=None):
     # Left-drag in the pinned panel: select text (panel-local coordinates).
     if layout:
         _p_top = 6
-        _p_height = max(0, bottom - _p_top + 1)
+        _p_bottom = bottom - _slider_rows()
+        _p_height = max(0, _p_bottom - _p_top + 1)
         _p_lines = len(_pin_rows(max(6, layout[3] - 1)))
         _p_scroll = min(_PIN_SCROLL, max(0, _p_lines - _p_height))
-        in_pin = _p_top <= y <= bottom and x >= layout[2]
+        in_pin = _p_top <= y <= _p_bottom and x >= layout[2]
         if pressed and in_pin and not _PIN_SELECTING:
             _PIN_SELECTING = True
             _PIN_SEL_START = (_p_scroll + y - _p_top, x - layout[2])
             _PIN_SEL_END = _PIN_SEL_START
             _SEL_START, _SEL_END = None, None
         elif _PIN_SELECTING and not released:
-            _cy = max(_p_top, min(bottom, y))
+            _cy = max(_p_top, min(_p_bottom, y))
             _cx = max(layout[2], min(layout[2] + layout[3] - 1, x))
             _PIN_SEL_END = (_p_scroll + _cy - _p_top, _cx - layout[2])
         if released and _PIN_SELECTING:
@@ -949,6 +1048,10 @@ def _handle_key(key):
     if key == curses.KEY_MOUSE:
         _handle_mouse()
         return
+    global _MODEL_MENU
+    if _MODEL_MENU and key == "\x1b":
+        _MODEL_MENU = False
+        return
     if isinstance(key, str):
         if key in ("\n", "\r"):
             message = _COMPOSER.strip()
@@ -1029,7 +1132,7 @@ def _sel_text():
         return ""
     if _SCREEN is None:
         return ""
-    height, width = _SCREEN.getmaxyx()
+    _, width = _SCREEN.getmaxyx()
     limit = min(width - 1, _MAX_WIDTH)
     layout = _pin_layout(limit)
     lw = layout[0] if layout else limit
@@ -1207,7 +1310,7 @@ def _render():
         phase = f"THINKING {time.monotonic() - _PHASE_START:.0f}s"
     phase_color = "violet" if _PHASE == "THINKING" else "green" if _PHASE == "READY" else "yellow"
     _put(0, max(35, limit - len(phase) - 3), phase, _attr(phase_color, True))
-    _put(1, 2, f"MODEL  {_MODEL}", _attr("blue"), max(5, limit - 27))
+    _put(1, 2, f"MODEL  {_MODEL}" + ((" ▴" if _MODEL_MENU else " ▾") if _model_menu_enabled() else ""), _attr("blue"), max(5, limit - 27))
     _put(1, max(2, limit - 22), f"SESSION {_SESSION[:8]}", _attr("muted"))
     _put(2, 0, "─" * limit, _attr("cyan"))
 
@@ -1292,7 +1395,8 @@ def _render():
         _put(4, right_x, (_PIN_TIME or "Awaiting ui_panel"), _attr("muted"), right_width)
         _put(5, right_x, "─" * right_width, _attr("muted"), right_width)
         content_top = 6
-        content_height = max(0, bottom - content_top + 1)
+        content_bottom = bottom - _slider_rows()
+        content_height = max(0, content_bottom - content_top + 1)
         lines = _pin_rows(max(6, right_width - 1))
         max_pin_scroll = max(0, len(lines) - content_height)
         # F3 = up, F4 = down. New panel updates reset scroll to the top.
@@ -1314,7 +1418,21 @@ def _render():
                          max(1, right_width - (_px - right_x)))
         if max_pin_scroll:
             progress = f"{pin_scroll + 1}-{min(len(lines), pin_scroll + content_height)}/{len(lines)}"
-            _put(bottom, max(right_x, limit - len(progress) - 1), progress, _attr("yellow"))
+            _put(content_bottom, max(right_x, limit - len(progress) - 1), progress, _attr("yellow"))
+        # Bottom sliders (FAST above DELAY) for main-program variables
+        # (click/drag/wheel). Each is hidden when its variable is missing.
+        sliders = _active_sliders(bottom)
+        if sliders:
+            _put(sliders[0][0] - 1, right_x, "─" * right_width, _attr("muted"), right_width)
+            bar_x, bar_w = _delay_bar_geometry(right_x, right_width)
+        for row, (var, label, lo, hi, _step, unit) in sliders:
+            value = _get_var(var)
+            _put(row, right_x, label, _attr("light"), right_width)
+            shown = max(lo, min(hi, value))
+            filled = 1 + round((shown - lo) * (bar_w - 1) / (hi - lo))
+            _put(row, bar_x, "■" * filled, _attr("fadeviolet", _SLIDER_DRAG == var), bar_w)
+            _put(row, bar_x + filled, "□" * (bar_w - filled), _attr("muted"), bar_w - filled)
+            _put(row, bar_x + bar_w, f" {value:>2}{unit}", _attr("light"), 5)
 
     # Dedicated composer below log: never overwritten by output.
     _put(height-4, 0, "─" * limit, _attr("cyan"))
@@ -1338,6 +1456,14 @@ def _render():
         _put(height-1, max(30, limit - 20), f"↑ {scroll} lines above", _attr("yellow"))
     else:
         _put(height-1, max(30, limit - 21), _time_label(), _attr("muted"))
+    if _MODEL_MENU and _model_menu_enabled():
+        opts = _model_options()
+        w = min(limit - 4, max(len(o) for o in opts) + 6)
+        _put(2, 2, "┌" + "─" * (w - 2) + "┐", _attr("muted"), w)
+        for i, o in enumerate(opts):
+            mark = "●" if o == _MODEL else " "
+            _put(3 + i, 2, "│" + f" {mark} {o}".ljust(w - 2)[:w - 2] + "│", _attr("light", o == _MODEL), w)
+        _put(3 + len(opts), 2, "└" + "─" * (w - 2) + "┘", _attr("muted"), w)
     try:
         _SCREEN.move(height-2, min(cursor_x, limit - 1))
     except curses.error:
@@ -1350,7 +1476,7 @@ def _append(label, message, color="muted", detail=False, full_text=None):
     message = _clean(message)
     with _LOCK:
         if _ACTIVE and _SCROLL > 0 and _SCREEN is not None:
-            height, width = _SCREEN.getmaxyx()
+            _, width = _SCREEN.getmaxyx()
             limit = min(width - 1, _MAX_WIDTH)
             layout = _pin_layout(limit)
             left_width = layout[0] if layout else limit
