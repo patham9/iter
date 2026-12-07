@@ -163,6 +163,12 @@ def _take_width(text, width):
     return text[:end]
 
 
+def _rows_append(row):
+    global _ROWS_GEN
+    _ROWS.append(row)
+    _ROWS_GEN += 1
+
+
 def _wrap(text, width):
     width = max(5, width)
     output = []
@@ -244,6 +250,8 @@ _PIN_SCROLL = 0
 _PIN_MTIME = None
 _PIN_VISIBLE = _PIN_PANEL
 _PIN_RESIZING = False
+_HOVER_SEP = False                   # pointer is over the panel separator (?1003h)
+_HOVER_ENABLED = os.getenv("ITER_HOVER", "1") != "0"
 _PIN_ROWS_CACHE = (None, None)
 _PIN_ANSI_PAIRS = {}
 _PIN_SELECTING = False               # dragging in pinned panel to select text
@@ -561,7 +569,12 @@ def _init_curses():
             # others need this even when curses.mousemask includes
             # REPORT_MOUSE_POSITION.
             try:
-                sys.stdout.write('[?1002h'); sys.stdout.flush()
+                sys.stdout.write('\x1b[?1002h')
+                if _HOVER_ENABLED:
+                    # All-motion tracking, written once at init.  Safe only
+                    # because _input_loop drains and coalesces motion events.
+                    sys.stdout.write('\x1b[?1003h')
+                sys.stdout.flush()
             except Exception:
                 pass
         except (curses.error, AttributeError):
@@ -604,7 +617,7 @@ def _restore_terminal():
         _SHUTDOWN = True
         _ACTIVE = False
         try:
-            sys.stdout.write('[?1002l')
+            sys.stdout.write('\x1b[?1003l\x1b[?1002l')
             sys.stdout.flush()
             _SCREEN.keypad(False)
             curses.nocbreak()
@@ -631,26 +644,75 @@ def poll_input():
         return ""
 
 
+def _is_hover_event(buttons):
+    """Pure pointer motion with no button and no drag/selection in progress."""
+    motion = getattr(curses, "REPORT_MOUSE_POSITION", 0)
+    if not motion or buttons & ~motion:
+        return False
+    return not (_SELECTING or _PIN_SELECTING or _LOG_DRAGGING or _PIN_RESIZING)
+
+
+def _update_hover(x, y):
+    """Set _HOVER_SEP from the last pointer position; True if it changed."""
+    global _HOVER_SEP
+    height, width = _SCREEN.getmaxyx()
+    layout = _pin_layout(min(width - 1, _MAX_WIDTH)) if height >= 9 and width >= 38 else None
+    hover = bool(layout and x == layout[1] and 3 <= y <= height - 5)
+    changed = hover != _HOVER_SEP
+    _HOVER_SEP = hover
+    return changed
+
+
 def _input_loop():
-    """Nonblocking keyboard reader: survives long LLM/tool network requests."""
-    global _PHASE
+    """Nonblocking keyboard reader: survives long LLM/tool network requests.
+
+    Drains ALL pending input each tick (bounded), coalesces pure hover
+    motion to the latest position, and renders at most once per tick.
+    Reading one event per tick (old behaviour) capped throughput at ~40
+    events/s, so ?1003h motion floods queued keystrokes for tens of seconds.
+    """
     last_tick = 0
     while not _SHUTDOWN:
-        key = None
+        busy = False
         with _LOCK:
             if not _ACTIVE:
                 break
-            try:
-                key = _SCREEN.get_wch()
-            except curses.error:
-                pass
-            if key is not None:
-                _handle_key(key)
+            dirty = False
+            hover_pos = None
+            deadline = time.monotonic() + 0.02
+            for _ in range(512):
+                try:
+                    key = _SCREEN.get_wch()
+                except curses.error:
+                    break
+                busy = True
+                try:
+                    if key == curses.KEY_MOUSE:
+                        try:
+                            event = curses.getmouse()
+                        except curses.error:
+                            continue
+                        if _is_hover_event(event[4]):
+                            hover_pos = (event[1], event[2])
+                            continue
+                        _handle_mouse(event)
+                    else:
+                        _handle_key(key)
+                except Exception:
+                    pass  # never let one bad event kill the input thread
+                dirty = True
+                if time.monotonic() > deadline:
+                    break
+            if hover_pos is not None:
+                try:
+                    dirty = _update_hover(*hover_pos) or dirty
+                except Exception:
+                    pass
             now = time.monotonic()
-            if key is not None or now - last_tick >= 0.35:
+            if dirty or now - last_tick >= 0.35:
                 _render()
                 last_tick = now
-        time.sleep(0.025 if key is not None else 0.06)
+        time.sleep(0.01 if busy else 0.03)
 
 
 def _scroll_thumb(total_rows, visible_rows, scroll):
@@ -714,14 +776,14 @@ def _pin_sel_text(width):
     return "\n".join(out).strip("\n")
 
 
-def _handle_mouse():
+def _handle_mouse(event=None):
     """Wheel scrolls the pane under the pointer; click/drag the log scrollbar."""
     global _SCROLL, _PIN_SCROLL, _LOG_DRAGGING, _COMPOSER, _CURSOR
     global _SELECTING, _SEL_START, _SEL_END, _EXPANDED
     global _PIN_RESIZING, _PIN_DESIRED_WIDTH
     global _PIN_SELECTING, _PIN_SEL_START, _PIN_SEL_END
     try:
-        _id, x, y, _z, buttons = curses.getmouse()
+        _id, x, y, _z, buttons = event if event is not None else curses.getmouse()
     except curses.error:
         return
     height, width = _SCREEN.getmaxyx()
@@ -732,6 +794,15 @@ def _handle_mouse():
     left_width = layout[0] if layout else limit
     top, bottom = 3, height - 5
     visible = bottom - top + 1
+    # Separator drag: every motion event changes the log width; don't
+    # re-wrap the whole log per event (that queued seconds of work).
+    _rsz_released = bool(buttons & curses.BUTTON1_RELEASED)
+    _rsz_moved = bool(buttons & getattr(curses, "REPORT_MOUSE_POSITION", 0))
+    if _PIN_RESIZING and (_rsz_moved or _rsz_released):
+        _PIN_DESIRED_WIDTH = max(26, min(limit - 62, limit - x - 1))
+        if _rsz_released:
+            _PIN_RESIZING = False
+        return
     log_total = len(_visual_rows(left_width - 2))
     log_max = max(0, log_total - visible)
     over_panel = bool(layout and x >= layout[2] and top <= y <= bottom)
@@ -888,7 +959,7 @@ def _handle_key(key):
                     del _HISTORY[0]
                 # The queued text also appears in the log, without waiting for
                 # the agent to finish its current inference.
-                _ROWS.append((_time_label(), "QUEUED", message, "yellow", False, 0, None))
+                _rows_append((_time_label(), "QUEUED", message, "yellow", False, 0, None))
                 _SCROLL = 0
             _COMPOSER, _CURSOR, _HISTORY_INDEX = "", 0, None
         elif key in ("\x7f", "\b", "\x08"):
@@ -1040,18 +1111,77 @@ def _copy_to_clipboard(text):
         pass
 
 
+_VIS_CACHE = (None, None)              # (key, rows) whole-log wrap cache
+_WRAP_CACHE = {}                       # id(row) -> (row, {(width, expanded): chunks})
+_WRAP_WIDTHS_KEPT = 8                  # widths remembered per row (resize back-and-forth)
+_VIS_LRU = []                          # recent (key, rows) for other widths
+_ROWS_GEN = 0                          # bumped on every _ROWS append
+
+
 def _visual_rows(width):
-    """Render event records as colored visual lines, preserving hard breaks."""
+    """Render event records as colored visual lines, preserving hard breaks.
+
+    Cached: the full list is rebuilt only when _ROWS, _EXPANDED or width
+    change, and each record's wrap is memoized so a rebuild after an append
+    is cheap. Callers must treat the returned list as read-only.
+    """
+    global _VIS_CACHE
+    key = (width, _ROWS_GEN, len(_ROWS), id(_ROWS[-1]) if _ROWS else 0,
+           frozenset(_EXPANDED))
+    if _VIS_CACHE[0] == key:
+        return _VIS_CACHE[1]
+    for _k, _v in _VIS_LRU:
+        if _k == key:
+            _VIS_CACHE = (key, _v)
+            return _v
     rows = []
     body_width = max(6, width - 21)
-    for stamp, name, message, color, detail, row_id, full_text in _ROWS:
-        text = full_text if full_text is not None and row_id in _EXPANDED else message
-        chunks = _wrap(text, body_width)
+    seen = {}
+    for row in _ROWS:
+        stamp, name, message, color, detail, row_id, full_text = row
+        expanded = full_text is not None and row_id in _EXPANDED
+        hit = _WRAP_CACHE.get(id(row))
+        if hit is None or hit[0] is not row:
+            hit = (row, {})
+        chunks = hit[1].get((body_width, expanded))
+        if chunks is None:
+            chunks = _wrap(full_text if expanded else message, body_width)
+            widths = hit[1]
+            if len(widths) >= _WRAP_WIDTHS_KEPT:
+                widths.pop(next(iter(widths)))
+            widths[(body_width, expanded)] = chunks
+        seen[id(row)] = hit
         for i, chunk in enumerate(chunks):
             rows.append((stamp if i == 0 and not detail else "",
                          name if i == 0 else "", chunk, color, detail, i != 0,
                          row_id, full_text))
+    _WRAP_CACHE.clear()
+    _WRAP_CACHE.update(seen)
+    _VIS_CACHE = (key, rows)
+    _VIS_LRU.append((key, rows))
+    del _VIS_LRU[:-_WRAP_WIDTHS_KEPT]
     return rows
+
+
+def _tail_visual_rows(width, need):
+    """Visual lines for just the newest records, enough to fill `need` lines.
+
+    Used while the panel separator is being dragged, so each frame costs
+    O(screen) instead of re-wrapping the whole log at every new width.
+    """
+    body_width = max(6, width - 21)
+    out = []
+    for row in reversed(_ROWS):
+        stamp, name, message, color, detail, row_id, full_text = row
+        expanded = full_text is not None and row_id in _EXPANDED
+        chunks = _wrap(full_text if expanded else message, body_width)
+        block = [(stamp if i == 0 and not detail else "", name if i == 0 else "",
+                  chunk, color, detail, i != 0, row_id, full_text)
+                 for i, chunk in enumerate(chunks)]
+        out[:0] = block
+        if len(out) >= need:
+            break
+    return out
 
 
 def _render():
@@ -1084,7 +1214,11 @@ def _render():
     # Log pane: content as well as labels is colored, according to event kind.
     top, bottom = 3, height - 5
     available = bottom - top + 1
-    visual = _visual_rows(left_width - 2)
+    if _PIN_RESIZING:
+        # Live separator drag: wrap only the rows that are on screen.
+        visual = _tail_visual_rows(left_width - 2, available + max(0, _SCROLL))
+    else:
+        visual = _visual_rows(left_width - 2)
     max_scroll = max(0, len(visual) - available)
     scroll = min(_SCROLL, max_scroll)
     end = max(0, len(visual) - scroll)
@@ -1150,7 +1284,8 @@ def _render():
     # Right-hand pinned panel, wholly independent of scrolling event rows.
     if layout:
         _, border_x, right_x, right_width = layout
-        sep_attr = _attr("cyan", True) if _PIN_RESIZING else _attr("muted")
+        sep_attr = (_attr("cyan", True) if _PIN_RESIZING
+                    else _attr("yellow", True) if _HOVER_SEP else _attr("muted"))
         for y in range(3, bottom + 1):
             _put(y, border_x, "│", sep_attr)
         _put(3, right_x, "◈ PINNED // " + _PIN_TITLE, _attr("cyan", True), right_width)
@@ -1221,11 +1356,19 @@ def _append(label, message, color="muted", detail=False, full_text=None):
             left_width = layout[0] if layout else limit
             _SCROLL += len(_wrap(message, max(6, left_width - 23)))
         _ROW_COUNTER += 1
-        _ROWS.append((_time_label(), str(label).upper(), message, color, detail, _ROW_COUNTER, full_text))
+        _rows_append((_time_label(), str(label).upper(), message, color, detail, _ROW_COUNTER, full_text))
         if _ACTIVE:
             _render()
         else:
             _print_event(label, message, color, detail)
+
+
+
+def _append_clipped(label, message, maximum, color, detail=False):
+    """Append a clipped row, keeping the full text for click-to-expand."""
+    clipped = _clip(message, maximum)
+    _append(label, clipped, color, detail,
+            full_text=str(message) if "display clipped" in clipped else None)
 
 
 def _print_event(label, message, color, detail=False):
@@ -1258,7 +1401,7 @@ def header(model, session_id, history_count):
     with _LOCK:
         _read_pin_file(force=True)
         if _init_curses():
-            _ROWS.append((_time_label(), "SYSTEM", f"Ready · {history_count} history messages · input active", "cyan", False, 0, None))
+            _rows_append((_time_label(), "SYSTEM", f"Ready · {history_count} history messages · input active", "cyan", False, 0, None))
             _render()
         else:
             _print_event("ITER", f"{model} · session {str(session_id)[:8]} · {history_count} messages", "cyan")
@@ -1316,28 +1459,28 @@ def wait(seconds):
 
 def incoming(message):
     _phase("READY")
-    _append("INPUT", _clip(message, TERMINAL_INPUT_CHARS), "cyan")
+    _append_clipped("INPUT", message, TERMINAL_INPUT_CHARS, "cyan")
 
 
 def status(message):
-    _append("STATUS", _clip(message, TERMINAL_INPUT_CHARS), "muted")
+    _append_clipped("STATUS", message, TERMINAL_INPUT_CHARS, "muted")
 
 
 def warning(label, message):
-    _append(label, _clip(message, TERMINAL_INPUT_CHARS), "yellow")
+    _append_clipped(label, message, TERMINAL_INPUT_CHARS, "yellow")
 
 
 def error(label, message):
-    _append(label, _clip(message, TERMINAL_RESULT_CHARS), "red")
+    _append_clipped(label, message, TERMINAL_RESULT_CHARS, "red")
 
 
 def failure(message):
     _phase("ERROR")
-    _append("FAILURE", _clip(message, TERMINAL_RESULT_CHARS), "red")
+    _append_clipped("FAILURE", message, TERMINAL_RESULT_CHARS, "red")
 
 
 def retry(message):
-    _append("RETRY", _clip(message, TERMINAL_RESULT_CHARS), "yellow")
+    _append_clipped("RETRY", message, TERMINAL_RESULT_CHARS, "yellow")
 
 
 def stopped():
