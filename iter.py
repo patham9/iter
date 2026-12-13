@@ -26,8 +26,6 @@ MAX_TOOL_CALLS = int(os.getenv("MAX_TOOL_CALLS", "10"))
 MAX_TOOL_OUTPUT_CHARS = int(os.getenv("MAX_TOOL_OUTPUT_CHARS", "5000"))
 MAX_EXPERIENCE_SIZE = int(os.getenv("MAX_EXPERIENCE_SIZE", "100"))
 RETAIN_EXPERIENCE_SIZE = int(os.getenv("RETAIN_EXPERIENCE_SIZE", "30"))
-MAX_FAST_STEPS = int(os.getenv("MAX_FAST_STEPS", "20"))
-SLOW_STEP_DELAY = int(os.getenv("SLOW_STEP_DELAY", "1"))
 ERROR_RECOVERY_TIME = float(os.getenv("ERROR_RECOVERY_TIME", "1"))
 RETURN_VALUE_PRESERVE = int(os.getenv("RETURN_VALUE_PRESERVE", "0"))
 RETURN_VALUE_PRESERVE_MESSAGES = int(os.getenv("RETURN_VALUE_PRESERVE_MESSAGES", "10"))
@@ -67,7 +65,7 @@ def dynamic_worker():
             result = {"description": description, "parameters": [parameter.name for parameter in parameters]}
         else:
             result = getattr(module, function)(*payload.get("args", []), **payload.get("kwargs", {}))
-            if function != "transform" and result is not None:
+            if function not in ("transform", "schedule") and result is not None:
                 result = str(result)
         output = {"ok": True, "result": result}
     except BaseException as error:
@@ -150,9 +148,9 @@ def receive():
             events.append(f"[CHANNEL ERROR in {path}: {type(error).__name__}: {error}. Repair {path} if needed.]")
     return "\n".join(events)
 
-def slow_wait_for_input():
-    tui.wait(SLOW_STEP_DELAY)
-    for second in range(SLOW_STEP_DELAY):
+def slow_wait_for_input(delay):
+    tui.wait(delay)
+    for second in range(delay):
         time.sleep(1)
         event_append = receive()
         if event_append:
@@ -212,6 +210,34 @@ def apply_transformation(messages, tools, paths):
             errors.append(f"[RUNTIME ERROR in {path}: {type(error).__name__}: {error}. Repair {path} if needed.]")
     return messages, tools, "\n".join(errors)
 
+
+def apply_scheduler(phase, state, event, tool_calls=()):
+    context = {"state": state, "event": event, "tool_calls": list(tool_calls),
+               "instructions": [], "status": "", "wait": None, "stop": False}
+    errors = []
+    paths = sorted(path for path in (Path("scheduler") / phase).glob("*.py") if not path.name.startswith("_"))
+    for path in paths:
+        try:
+            result = invoke_dynamic(path, "schedule", context)
+            if not result["ok"]:
+                raise RuntimeError(result["error"])
+            candidate = result["result"]
+            if (not isinstance(candidate, dict) or not isinstance(candidate.get("state"), dict)
+                    or candidate.get("event") != event or candidate.get("tool_calls") != list(tool_calls)
+                    or not isinstance(candidate.get("instructions"), list)
+                    or not all(isinstance(item, str) for item in candidate["instructions"])
+                    or not isinstance(candidate.get("status"), str)
+                    or not isinstance(candidate.get("stop"), bool)
+                    or "wait" not in candidate
+                    or (candidate["wait"] is not None and type(candidate["wait"]) is not int)):
+                raise ValueError("Invalid scheduler context")
+            context = candidate
+            if context["stop"]:
+                break
+        except Exception as error:
+            errors.append(f"[SCHEDULER ERROR in {path}: {type(error).__name__}: {error}. Repair {path} if needed.]")
+    return context, "\n".join(errors)
+
 def load_memory():
     memory_paths = [path for path in sorted(Path("memory").rglob("*")) if path.is_file() and not any(part.startswith("_") for part in path.relative_to("memory").parts)]
     memory_contents = [(path, path.read_text(encoding="utf-8", errors="replace").strip()) for path in memory_paths]
@@ -237,7 +263,9 @@ client = openai.OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=LLM_TIMEOUT, 
 time.sleep(INIT_WAIT)
 Path("memory").mkdir(exist_ok=True)
 Path("transformations").mkdir(exist_ok=True)
-post_task_mode, autonomous_steps, new_burst, pending_event_append = False, 0, True, ""
+Path("scheduler/before").mkdir(parents=True, exist_ok=True)
+Path("scheduler/after").mkdir(parents=True, exist_ok=True)
+scheduler_state, pending_event_append, pending_scheduler_error = {}, "", ""
 cleanup_interval = MAX_EXPERIENCE_SIZE - RETAIN_EXPERIENCE_SIZE
 cleanup_bucket = -1  # clean once after a restart; the loop then records the bucket from the loaded length
 tui.header(MODEL, SESSION_ID, len(experience)) # Starts Terminal UI
@@ -261,21 +289,21 @@ while True:
         time.sleep(DEFAULT_DELAY)
         event_append = pending_event_append or receive()
         if event_append:
-            autonomous_steps, new_burst, post_task_mode = 0, False, False
             tui.incoming(event_append)
             experience += [{"role": "user", "content": "Step " + get_current_time() + ": " + event_append}]
             save_experience(experience)
             pending_event_append = ""
-            base_temporary_message = []
-        elif new_burst:
-            post_task_mode, new_burst = True, False
-            tui.status("Autonomous task selection")
-            base_temporary_message = [{"role": "user", "content": "Step " + get_current_time() + ": [TASK COMPLETED. DO NOT RE-SEND THE COMPLETED RESPONSE BUT SEND IN CASE YOU FORGOT. NOW QUERY FOR AND PICK A TASK BASED ON YOUR GOALS, PREFERABLY MEMORY CONSOLIDATION: FINDING EPISODES WHICH SUPPORT / CONTRADICT LTM ITEMS, LINKING EPISODES, PROMOTING USEFUL MEMORIES]"}]
-        elif post_task_mode:
-            base_temporary_message = [{"role": "user", "content": "Step " + get_current_time() + ": [NO NEW USER INPUT. CONTINUE AUTONOMOUS WORK. DO NOT REPEAT THE PREVIOUS RESPONSE. ONLY USE send FOR GENUINELY NEW INFORMATION OR WHEN USER INPUT IS NEEDED.]"}]
-        else:
-            base_temporary_message = [{"role": "user", "content": "Step " + get_current_time() + ": [NO ADDITIONAL USER INPUT. CONTINUE THE CURRENT USER TASK.]"}]
         history_checkpoint = len(experience) #as we want not to loose user input even when exception
+        scheduling, scheduler_error = apply_scheduler("before", scheduler_state, event_append)
+        scheduler_state = scheduling["state"]
+        if scheduling["status"]:
+            tui.status(scheduling["status"])
+        base_temporary_message = [{"role": "user", "content": "Step " + get_current_time() + ": " + instruction} for instruction in scheduling["instructions"]]
+        scheduler_errors = "\n".join(error for error in (pending_scheduler_error, scheduler_error) if error)
+        if scheduler_errors:
+            tui.error("SCHED !", scheduler_errors)
+            base_temporary_message += [{"role": "user", "content": scheduler_errors}]
+        pending_scheduler_error = ""
         retry_message = None
         while True:
             temporary_message = list(base_temporary_message)
@@ -352,14 +380,10 @@ while True:
             tui.tool_call(tool_name, tool_arguments, ret, failed)
         history_checkpoint = len(experience) #tool calls succeeded, even on later exception we won't unroll them
         save_experience(experience)
-        autonomous_steps = 0 if event_append else autonomous_steps + 1
-        called_nop = any(call.function.name == "nop" for call in message.tool_calls)
-        if called_nop:
-            new_burst, autonomous_steps = True, 0
-            pending_event_append = slow_wait_for_input()
-        elif autonomous_steps >= MAX_FAST_STEPS:
-            autonomous_steps = 0
-            pending_event_append = slow_wait_for_input()
+        scheduling, pending_scheduler_error = apply_scheduler("after", scheduler_state, event_append, [call.function.name for call in message.tool_calls])
+        scheduler_state = scheduling["state"]
+        if scheduling["wait"] is not None:
+            pending_event_append = slow_wait_for_input(scheduling["wait"])
     except KeyboardInterrupt:
         tui.stopped()
         break
