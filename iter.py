@@ -126,7 +126,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "--invoke":
 def get_current_time():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-def receive():
+def receive(channel_errors):
     events = []
     # The fullscreen TUI owns stdin; collect its completed input lines.
     if tui.terminal_ui_active():
@@ -147,14 +147,14 @@ def receive():
             if event:
                 events.append("[" + path.stem + "] " + str(event))
         except Exception as error:
-            events.append(f"[CHANNEL ERROR in {path}: {type(error).__name__}: {error}. Repair {path} if needed.]")
+            channel_errors.append(f"[CHANNEL ERROR in {path}: {type(error).__name__}: {error}. Repair {path} if needed.]")
     return "\n".join(events)
 
-def slow_wait_for_input():
+def slow_wait_for_input(channel_errors):
     tui.wait(SLOW_STEP_DELAY)
     for second in range(SLOW_STEP_DELAY):
         time.sleep(1)
-        event_append = receive()
+        event_append = receive(channel_errors)
         if event_append:
             return event_append
     return ""
@@ -237,6 +237,7 @@ client = openai.OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=LLM_TIMEOUT, 
 time.sleep(INIT_WAIT)
 Path("memory").mkdir(exist_ok=True)
 Path("transformations").mkdir(exist_ok=True)
+channel_errors = []
 post_task_mode, autonomous_steps, new_burst, pending_event_append = False, 0, True, ""
 cleanup_interval = MAX_EXPERIENCE_SIZE - RETAIN_EXPERIENCE_SIZE
 cleanup_bucket = -1  # clean once after a restart; the loop then records the bucket from the loaded length
@@ -259,7 +260,7 @@ while True:
     history_checkpoint = len(experience) #before user input
     try:
         time.sleep(DEFAULT_DELAY)
-        event_append = pending_event_append or receive()
+        event_append = pending_event_append or receive(channel_errors)
         if event_append:
             autonomous_steps, new_burst, post_task_mode = 0, False, False
             tui.incoming(event_append)
@@ -276,6 +277,11 @@ while True:
         else:
             base_temporary_message = [{"role": "user", "content": "Step " + get_current_time() + ": [NO ADDITIONAL USER INPUT. CONTINUE THE CURRENT USER TASK.]"}]
         history_checkpoint = len(experience) #as we want not to loose user input even when exception
+        if channel_errors:
+            error_message = "\n".join(dict.fromkeys(channel_errors))
+            tui.error("CHANNEL !", error_message)
+            base_temporary_message += [{"role": "user", "content": error_message}]
+            channel_errors.clear()
         retry_message = None
         while True:
             temporary_message = list(base_temporary_message)
@@ -356,10 +362,10 @@ while True:
         called_nop = any(call.function.name == "nop" for call in message.tool_calls)
         if called_nop:
             new_burst, autonomous_steps = True, 0
-            pending_event_append = slow_wait_for_input()
+            pending_event_append = slow_wait_for_input(channel_errors)
         elif autonomous_steps >= MAX_FAST_STEPS:
             autonomous_steps = 0
-            pending_event_append = slow_wait_for_input()
+            pending_event_append = slow_wait_for_input(channel_errors)
     except KeyboardInterrupt:
         tui.stopped()
         break
