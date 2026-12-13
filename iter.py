@@ -44,7 +44,6 @@ BASE_URL = os.getenv("BASE_URL", "http://192.168.64.1:2277/v1")
 API_KEY = os.getenv("AI_API_KEY", "dummy")
 TOOL_CHOICE = os.getenv("TOOL_CHOICE", "auto")
 
-
 # --------------------------------------------------------------------
 # 1. Dynamic execution:
 # --------------------------------------------------------------------
@@ -77,7 +76,6 @@ def dynamic_worker():
         result_path.write_text(json.dumps(output, ensure_ascii=False))
     except BaseException as error:
         result_path.write_text(json.dumps({"ok": False, "error": f"Result serialization failed: {type(error).__name__}: {error}"}, ensure_ascii=False))
-
 
 def invoke_dynamic(path, function, /, *args, **kwargs):
     result_fd, result_file = tempfile.mkstemp(prefix="iter-result-", suffix=".json")
@@ -118,7 +116,6 @@ def invoke_dynamic(path, function, /, *args, **kwargs):
             except FileNotFoundError:
                 pass
 
-
 if len(sys.argv) > 1 and sys.argv[1] == "--invoke":
     dynamic_worker()
     sys.exit(0)
@@ -128,7 +125,6 @@ if len(sys.argv) > 1 and sys.argv[1] == "--invoke":
 # --------------------------------------------------------------------
 def get_current_time():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
 
 def receive():
     events = []
@@ -154,7 +150,6 @@ def receive():
             events.append(f"[CHANNEL ERROR in {path}: {type(error).__name__}: {error}. Repair {path} if needed.]")
     return "\n".join(events)
 
-
 def slow_wait_for_input():
     tui.wait(SLOW_STEP_DELAY)
     for second in range(SLOW_STEP_DELAY):
@@ -163,7 +158,6 @@ def slow_wait_for_input():
         if event_append:
             return event_append
     return ""
-
 
 def save_experience(experience):
     with open("experience.tmp", "w", encoding="utf-8") as file:
@@ -188,13 +182,11 @@ def load_tools():
             errors.append(f"[TOOL ERROR in {path}: {type(error).__name__}: {error}. Repair {path} if needed.]")
     return inops, len(paths) - MAX_TOOLS, "\n".join(errors)
 
-
 def native_tools(inops):
     tools = []
     for name, (path, description, parameters) in inops.items():
         tools.append({"type": "function", "function": {"name": name, "description": description, "parameters": {"type": "object", "properties": { parameter: { "type": "string" } for parameter in parameters }, "required": [parameter for parameter in parameters], "additionalProperties": False}}})
     return tools
-
 
 def load_transformation_descriptions():
     paths = sorted(path for path in Path("transformations").glob("*.py") if not path.name.startswith("_"))
@@ -208,7 +200,6 @@ def load_transformation_descriptions():
             entries.append(f"{path.stem}: [DESCRIPTION MISSING]")
     return "\n".join(entries), active_paths, max(0, len(paths) - MAX_CONTEXT_TRANSFORMATIONS)
 
-
 def apply_transformation(messages, tools, paths):
     errors = []
     for path in paths:
@@ -220,7 +211,6 @@ def apply_transformation(messages, tools, paths):
         except Exception as error:
             errors.append(f"[RUNTIME ERROR in {path}: {type(error).__name__}: {error}. Repair {path} if needed.]")
     return messages, tools, "\n".join(errors)
-
 
 def load_memory():
     memory_paths = [path for path in sorted(Path("memory").rglob("*")) if path.is_file() and not any(part.startswith("_") for part in path.relative_to("memory").parts)]

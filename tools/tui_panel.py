@@ -1,6 +1,6 @@
 """Optional Iter dynamic tool: update the terminal's pinned side panel.
 
-Copy this file to tools/ui_panel.py. It uses the same persistent UI
+Copy this file to tools/tui_panel.py. It uses the same persistent UI
 state as tui.py; changes appear even during an ongoing inference.
 """
 
