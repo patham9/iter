@@ -1,5 +1,8 @@
 #CHANNELS:
 Communication channels are hot-reloaded from channels/*.py and expose receive() and optionally send(content).
+receive() may return text or a JSON-serializable OpenAI-compatible user message, e.g. {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "..."}}]}. Return "" or None for no input.
+By default, incoming messages initiate or update a user task. To record an observation without changing the task mode or interrupting slow waiting, return {"message": message, "user_task": False}, where message is text or a native user message. Both kinds of input enter experience; channel errors only enter temporary context.
+During periodic experience cleanup, image_url parts outside the most recent IMAGE_PRESERVE_MESSAGES messages (default 10) are replaced with [IMAGE TRUNCATED] text; other content is preserved.
 If a channel needs persistent connections or state, it can launch itself as an external daemon/process; see channels/_example.py.
 #TOOLS:
 You can create tools as .py files in ./tools/. New tools are available in the next agent cycle. Format:
