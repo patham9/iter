@@ -196,10 +196,11 @@
 
 (= (channel_paths) (python-files "channels"))
 
+;; returns (event "message") or (failed "diagnostic")
 (= (receive_channel $path $timeout)
    (case (invoke_dynamic $path "receive" () (no-kwargs) $timeout)
-         (((ok $event) (if (or (== $event null) (== $event "")) "" (atomics_to_string ("[" (file-stem $path) "] " $event))))
-          ((error $error) (atomics_to_string ("[CHANNEL ERROR in " $path ": RuntimeError: " $error ". Repair " $path " if needed.]"))))))
+         (((ok $event) (event (if (or (== $event null) (== $event "")) "" (atomics_to_string ("[" (file-stem $path) "] " $event)))))
+          ((error $error) (failed (atomics_to_string ("[CHANNEL ERROR in " $path ": RuntimeError: " $error ". Repair " $path " if needed.]")))))))
 
 (= (limit-description $description $max_description_chars)
    (if (> (string_length $description) $max_description_chars)

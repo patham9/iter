@@ -147,7 +147,7 @@ def tui_tool_call(name, arguments, ret, failed):
         args = str(arguments)
     tui.tool_call(str(name), args, str(ret), str(failed) == "true"); return True
 
-def ui_input():
+def tui_input():
     """Completed input lines of the fullscreen TUI (which owns stdin), as one event string."""
     lines = []
     while tui.terminal_ui_active():
@@ -157,6 +157,6 @@ def ui_input():
         lines.append("[terminal] " + line)
     return "\n".join(lines)
 
-def ui_skip_channel(stem):
+def tui_skip_channel(stem):
     """'yes' if the channel must be skipped to avoid a competing stdin reader."""
     return "yes" if tui.terminal_ui_active() and str(stem) == "terminal" else "no"

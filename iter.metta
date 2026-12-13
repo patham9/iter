@@ -64,12 +64,17 @@
 ;; 2. Runtime helpers (receive, slow_wait_for_input)
 ;; --------------------------------------------------------------------
 (= (receive)
-   (join "\n" (filter-atom (cons-atom (ui_input) ;the fullscreen TUI owns stdin; collect its completed input lines
-                                      (map-atom (channel_paths) $path
-                                                (if (== (ui_skip_channel (file-stem $path)) "yes")
-                                                    "" ;avoid a competing stdin reader
-                                                    (receive_channel $path (DYNAMIC_TIMEOUT)))))
-                           $event (not (empty-string $event)))))
+   (let* (($input (tui_input)) ;the fullscreen TUI owns stdin
+          ($results (map-atom (channel_paths) $path
+                              (if (== (tui_skip_channel (file-stem $path)) "yes")
+                                  (event "") ;avoid a competing stdin reader
+                                  (receive_channel $path (DYNAMIC_TIMEOUT)))))
+          ($events (map-atom (filter-atom $results $r (== (car-atom $r) event)) $r (index-atom $r 1)))
+          ($errors (map-atom (filter-atom $results $r (== (car-atom $r) failed)) $r (index-atom $r 1))))
+         (progn (change-state! &channel_errors
+                               (foldl-atom $errors (get-state &channel_errors) $acc $error
+                                           (if (is-member $error $acc) $acc (snoc $acc $error))))
+                (join "\n" (filter-atom (cons-atom $input $events) $event (not (empty-string $event)))))))
 
 (= (slow_wait_for_input) (progn (tui_wait (SLOW_STEP_DELAY)) (slow_wait_for_input 0)))
 (= (slow_wait_for_input $second)
@@ -120,6 +125,7 @@
           (change-state! &autonomous_steps 0)
           (change-state! &new_burst true)
           (change-state! &pending_event_append "")
+          (change-state! &channel_errors ())
           (change-state! &cleanup_bucket -1)
           (Loop)))
 
@@ -160,6 +166,11 @@
                      (change-state! &base_temporary_message ((user (step "[NO NEW USER INPUT. CONTINUE AUTONOMOUS WORK. DO NOT REPEAT THE PREVIOUS RESPONSE. ONLY USE send FOR GENUINELY NEW INFORMATION OR WHEN USER INPUT IS NEEDED.]"))))
                      (change-state! &base_temporary_message ((user (step "[NO ADDITIONAL USER INPUT. CONTINUE THE CURRENT USER TASK.]")))))))
          (change-state! &history_checkpoint (size-atom (get-state &experience))) ;as we want not to loose user input even when exception
+         (if (not (== (get-state &channel_errors) ()))
+             (let $error_message (join "\n" (get-state &channel_errors))
+                  (progn (tui_error "CHANNEL !" $error_message)
+                         (push! &base_temporary_message (user $error_message))
+                         (change-state! &channel_errors ()))) _)
          (LLMLoop ()) ;the inner while True, sets &INOPS &response &message &tool_calls
          (push! &experience (assistant (if (KEEP_REASONING_IN_EPISODE)
                                            (get-state &message)
