@@ -93,7 +93,8 @@ Lower STEPS and higher DELAY values make the agent slower and cheaper to run. Hi
 
 ### Model Selection
 
-<img src="https://github.com/user-attachments/assets/7367e0f1-41e1-4871-b5ba-93c14836e33a" alt="Model selection menu" width="800">
+<img src="https://github.com/user-attachments/assets/7367e0f1-41e1-4871-b5ba-93c14836e33a" alt="Model selection menu" width="400">
+
 *Figure 2. The model selection menu.*
 
 With OpenRouter as the endpoint, click the `MODEL` label in the header to open a menu of five preset models, then click one to select it (`Esc` closes the menu). The new model is used from the next model call onward, at the same endpoint (`BASE_URL`), and the change is recorded in the log.
