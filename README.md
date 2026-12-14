@@ -64,7 +64,7 @@ The memory and reasoning extensions require [PeTTa](https://github.com/trueagi-i
 
 When run in an interactive terminal, Iter opens a full-screen console. It uses only the Python standard library (`curses`) and works over SSH and inside `tmux` or `screen`.
 
-<img src="https://github.com/user-attachments/assets/5763bbde-86ad-4c4c-adc5-f92afdcc98ea" alt="Iter terminal interface" width="800">
+<img src="https://github.com/user-attachments/assets/5763bbde-86ad-4c4c-adc5-f92afdcc98ea" alt="Iter terminal interface" width="1000">
 
 *Figure 1. The terminal interface: activity log (left), pinned panel with sliders (right), input area (bottom).*
 
