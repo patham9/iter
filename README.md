@@ -64,7 +64,7 @@ The memory and reasoning extensions require [PeTTa](https://github.com/trueagi-i
 
 When run in an interactive terminal, Iter opens a full-screen console. It uses only the Python standard library (`curses`) and works over SSH and inside `tmux` or `screen`.
 
-![Iter terminal interface](docs/img/tui_main.png)
+![Iter terminal interface]([docs/img/tui_main.png](https://github.com/user-attachments/assets/5763bbde-86ad-4c4c-adc5-f92afdcc98ea))
 
 *Figure 1. The terminal interface: activity log (left), pinned panel with sliders (right), input area (bottom).*
 
@@ -93,7 +93,7 @@ Lower STEPS and higher DELAY values make the agent slower and cheaper to run. Hi
 
 ### Model Selection
 
-![Model selection menu](docs/img/tui_model_menu.png)
+![Model selection menu]([docs/img/tui_model_menu.png](https://github.com/user-attachments/assets/7367e0f1-41e1-4871-b5ba-93c14836e33a))
 
 *Figure 2. The model selection menu.*
 
