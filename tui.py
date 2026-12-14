@@ -218,15 +218,23 @@ _SCREEN = None
 _INPUT_THREAD = None
 _ACTIVE = False
 _MODEL = ""
-# Model dropdown (top-left MODEL label). TUI_MODELS env overrides, comma-separated.
-_MODEL_CHOICES = [m.strip() for m in os.getenv("TUI_MODELS", "anthropic/claude-opus-5.5,anthropic/claude-sonnet-5.5,z-ai/glm-5.2,z-ai/glm-5.3,openai/gpt-5").split(",") if m.strip()][:5]
+# Model dropdown (top-left MODEL label). Preset OpenRouter models.
+_MODEL_CHOICES = [
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-sonnet-5.5",
+    "z-ai/glm-5.2",
+    "z-ai/glm-5.3",
+    "openai/gpt-5",
+]
 _MODEL_MENU = False
 
 
 def _model_menu_enabled():
-    """Model menu only if the host __main__ exists and exposes MODEL (like sliders)."""
+    """Model menu only on OpenRouter, and only if the host __main__ exposes MODEL."""
     main = sys.modules.get("__main__")
-    return main is not None and hasattr(main, "MODEL")
+    if main is None or not hasattr(main, "MODEL"):
+        return False
+    return "openrouter.ai" in str(getattr(main, "BASE_URL", ""))
 
 
 def _model_options():
