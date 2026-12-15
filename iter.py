@@ -67,7 +67,11 @@ def dynamic_worker():
                 description = description[:MAX_TOOL_DESCRIPTION_CHARS] + " [DESCRIPTION TRUNCATED]"
             result = {"description": description, "parameters": [parameter.name for parameter in parameters]}
         else:
-            result = getattr(module, function)(*payload.get("args", []), **payload.get("kwargs", {}))
+            callback = getattr(module, function)
+            kwargs = payload.get("kwargs", {})
+            if function == "receive" and "experience" not in inspect.signature(callback).parameters:
+                kwargs.pop("experience", None)
+            result = callback(*payload.get("args", []), **kwargs)
             if function != "transform" and result is not None and not (function == "receive" and isinstance(result, dict)):
                 result = str(result)
         output = {"ok": True, "result": result}
@@ -147,7 +151,7 @@ def message_text(message):
         return content
     return "\n".join(part["text"] if part["type"] == "text" else "[" + part["type"] + "]" for part in content)
 
-def receive(channel_errors):
+def receive(experience, channel_errors):
     events = []
     user_task = False
     # The fullscreen TUI owns stdin; collect its completed input lines.
@@ -163,7 +167,7 @@ def receive(channel_errors):
         if tui.terminal_ui_active() and path.stem == "terminal":
             continue  # Avoid a competing stdin reader.
         try:
-            result = invoke_dynamic(path, "receive")
+            result = invoke_dynamic(path, "receive", experience=experience)
             if not result["ok"]:
                 raise RuntimeError(result["error"])
             event = result["result"]
@@ -190,12 +194,12 @@ def receive(channel_errors):
     return ([{"role": "user", "content": event} if isinstance(event, str) else event
              for event in events], user_task)
 
-def slow_wait_for_input(channel_errors):
+def slow_wait_for_input(experience, channel_errors):
     tui.wait(SLOW_STEP_DELAY)
     events = []
     for second in range(SLOW_STEP_DELAY):
         time.sleep(1)
-        received, user_task = receive(channel_errors)
+        received, user_task = receive(experience, channel_errors)
         events.extend(received)
         if user_task:
             return events, True
@@ -312,7 +316,7 @@ while True:
         time.sleep(DEFAULT_DELAY)
         event_append, user_task = pending_event_append
         if not user_task:
-            received, user_task = receive(channel_errors)
+            received, user_task = receive(experience, channel_errors)
             event_append = event_append + received
         if event_append:
             tui.incoming("\n".join(message_text(event) for event in event_append))
@@ -417,10 +421,10 @@ while True:
         called_nop = any(call.function.name == "nop" for call in message.tool_calls)
         if called_nop:
             new_burst, autonomous_steps = True, 0
-            pending_event_append = slow_wait_for_input(channel_errors)
+            pending_event_append = slow_wait_for_input(experience, channel_errors)
         elif autonomous_steps >= MAX_FAST_STEPS:
             autonomous_steps = 0
-            pending_event_append = slow_wait_for_input(channel_errors)
+            pending_event_append = slow_wait_for_input(experience, channel_errors)
     except KeyboardInterrupt:
         tui.stopped()
         break
