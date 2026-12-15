@@ -9,6 +9,8 @@ DESCRIPTION = "Tracks reliability of tools"
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_DIR = ROOT / "transformations" / ".runtime"
 RELIABILITY_FILE = RUNTIME_DIR / "tool_reliability.json"
+SEEN_FILE = RUNTIME_DIR / "tool_reliability_seen.json"
+SEEN_MAX = 2000  # keep newest N tool_call_ids
 
 ERROR_RE = re.compile(r"\b(error|traceback|exception|not found|invalid|failed|timed out|TIMEOUT)\b", re.IGNORECASE)
 
@@ -53,8 +55,23 @@ def transform(messages, tools):
         nm = call_map.get(tid)
         if nm:
             ok = not bool(ERROR_RE.search(c))
-            updates.append((nm, ok))
+            updates.append((tid, nm, ok))
     
+    # Count each tool_call_id only once (messages are re-seen every cycle)
+    seen = []
+    try:
+        seen = json.loads(SEEN_FILE.read_text())
+        if not isinstance(seen, list): seen = []
+    except Exception:
+        seen = []
+    seen_set = set(seen)
+    fresh = []
+    for tid, nm, ok in updates:
+        if tid in seen_set:
+            continue
+        seen_set.add(tid); seen.append(tid)
+        fresh.append((nm, ok))
+    updates = fresh
     if not updates:
         return messages, tools
     
@@ -94,4 +111,12 @@ def transform(messages, tools):
         try: os.unlink(tmp)
         except: pass
     
+    try:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(RUNTIME_DIR), suffix=".json.tmp")
+        with os.fdopen(fd, "w") as f:
+            json.dump(seen[-SEEN_MAX:], f)
+        os.replace(tmp, str(SEEN_FILE))
+    except Exception:
+        pass
     return messages, tools
