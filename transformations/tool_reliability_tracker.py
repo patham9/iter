@@ -10,7 +10,30 @@ ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_DIR = ROOT / "transformations" / ".runtime"
 RELIABILITY_FILE = RUNTIME_DIR / "tool_reliability.json"
 SEEN_FILE = RUNTIME_DIR / "tool_reliability_seen.json"
-SEEN_MAX = 2000  # keep newest N tool_call_ids
+SEEN_MAX = 2000
+
+# Tools whose output is retrieved text (may legitimately contain "error" etc.)
+PASSTHROUGH_TOOLS = {"episodes", "search_transcript"}
+
+def _load_seen():
+    try:
+        return list(json.loads(SEEN_FILE.read_text()))
+    except Exception:
+        return []
+
+def _atomic_write(path, obj):
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=str(RUNTIME_DIR), suffix=".json.tmp")
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, indent=2)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, str(path))
+    except Exception:
+        try:
+            if tmp: os.unlink(tmp)
+        except Exception:
+            pass
 
 ERROR_RE = re.compile(r"\b(error|traceback|exception|not found|invalid|failed|timed out|TIMEOUT)\b", re.IGNORECASE)
 
@@ -41,7 +64,10 @@ def transform(messages, tools):
                 if tid and nm:
                     call_map[tid] = nm
     
-    # Collect updates
+    # Collect updates (each tool_call_id counted once across all calls)
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    seen_list = _load_seen()
+    seen = set(seen_list)
     updates = []
     for m in recent:
         if m.get("role") != "tool":
@@ -52,31 +78,20 @@ def transform(messages, tools):
         tid = m.get("tool_call_id", "")
         if not tid:
             continue
+        if tid in seen:
+            continue
         nm = call_map.get(tid)
         if nm:
-            ok = not bool(ERROR_RE.search(c))
-            updates.append((tid, nm, ok))
+            ok = True if nm in PASSTHROUGH_TOOLS else not bool(ERROR_RE.search(c))
+            updates.append((nm, ok))
+            seen.add(tid); seen_list.append(tid)
     
-    # Count each tool_call_id only once (messages are re-seen every cycle)
-    seen = []
-    try:
-        seen = json.loads(SEEN_FILE.read_text())
-        if not isinstance(seen, list): seen = []
-    except Exception:
-        seen = []
-    seen_set = set(seen)
-    fresh = []
-    for tid, nm, ok in updates:
-        if tid in seen_set:
-            continue
-        seen_set.add(tid); seen.append(tid)
-        fresh.append((nm, ok))
-    updates = fresh
     if not updates:
         return messages, tools
     
+    _atomic_write(SEEN_FILE, seen_list[-SEEN_MAX:])
+
     # Load once
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     scores = {}
     try:
         txt = RELIABILITY_FILE.read_text().strip()
@@ -100,23 +115,6 @@ def transform(messages, tools):
         if ok: s["successes"] = s.get("successes", 0) + 1
         else: s["failures"] = s.get("failures", 0) + 1
     
-    # Write once atomically
-    try:
-        fd, tmp = tempfile.mkstemp(dir=str(RUNTIME_DIR), suffix=".json.tmp")
-        with os.fdopen(fd, "w") as f:
-            json.dump(scores, f, indent=2)
-            f.flush(); os.fsync(f.fileno())
-        os.replace(tmp, str(RELIABILITY_FILE))
-    except Exception:
-        try: os.unlink(tmp)
-        except: pass
-    
-    try:
-        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(RUNTIME_DIR), suffix=".json.tmp")
-        with os.fdopen(fd, "w") as f:
-            json.dump(seen[-SEEN_MAX:], f)
-        os.replace(tmp, str(SEEN_FILE))
-    except Exception:
-        pass
+    _atomic_write(RELIABILITY_FILE, scores)
+
     return messages, tools
