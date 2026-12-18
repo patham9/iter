@@ -230,11 +230,11 @@ _MODEL_MENU = False
 
 
 def _model_menu_enabled():
-    """Model menu only on OpenRouter, and only if the host __main__ exposes MODEL."""
-    main = sys.modules.get("__main__")
-    if main is None or not hasattr(main, "MODEL"):
+    """Model menu only on OpenRouter when Iter's LLM configuration is loaded."""
+    llm = sys.modules.get("utils")
+    if llm is None or not hasattr(llm, "MODEL"):
         return False
-    return "openrouter.ai" in str(getattr(main, "BASE_URL", ""))
+    return "openrouter.ai" in str(getattr(llm, "BASE_URL", ""))
 
 
 def _model_options():
@@ -243,10 +243,50 @@ def _model_options():
 
 def _set_model(name):
     global _MODEL
-    main = sys.modules.get("__main__")
-    if main is not None and hasattr(main, "MODEL"):
-        main.MODEL = name
+    llm = sys.modules.get("utils")
+    if llm is not None and hasattr(llm, "MODEL"):
+        llm.MODEL = name
     _MODEL = name
+
+
+def _tool_choice_label():
+    llm = sys.modules.get("utils")
+    if llm is None or not hasattr(llm, "TOOL_CHOICE"):
+        return ""
+    return f"TOOLS {llm.TOOL_CHOICE}"
+
+
+def _toggle_tool_choice():
+    llm = sys.modules.get("utils")
+    if llm is None or not hasattr(llm, "TOOL_CHOICE"):
+        return
+    llm.TOOL_CHOICE = "auto" if llm.TOOL_CHOICE == "required" else "required"
+    _rows_append((_time_label(), "SYSTEM", f"Tool choice → {llm.TOOL_CHOICE}", "cyan", False, 0, None))
+
+
+def _header_controls(limit):
+    """Keep the model and tool choice adjacent; share layout with mouse input."""
+    model = f"MODEL  {_MODEL}"
+    arrow = (" ▴" if _MODEL_MENU else " ▾") if _model_menu_enabled() else ""
+    session_x = max(2, limit - 22)
+    label = _tool_choice_label()
+    if not label:
+        return session_x, None, "", _take_width(model + arrow, max(5, limit - 27))
+    # Reserve the larger toggle label so switching auto/required does not
+    # move the model or cause other header elements to overlap.
+    slot = max(_disp_width(label), len("TOOLS required"))
+    if 2 + _disp_width(model + arrow) + 2 + slot + 2 > session_x:
+        session_x = None
+    edge = session_x - 2 if session_x is not None else limit
+    model_width = max(1, edge - 4 - slot)
+    model_space = max(0, model_width - _disp_width(arrow))
+    if _disp_width(model) > model_space:
+        model = _take_width(model, model_space - 1) + "…" if model_space else ""
+    model_label = _take_width(model + arrow, model_width)
+    tool_x = 2 + _disp_width(model_label) + 2
+    return session_x, tool_x, label, model_label
+
+
 _SESSION = ""
 _PHASE = "READY"
 _PHASE_START = 0.0
@@ -970,6 +1010,12 @@ def _handle_mouse(event=None):
         return
     global _MODEL_MENU
     _m_click = bool(buttons & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED))
+    limit = min(width - 1, _MAX_WIDTH)
+    _session_x, tool_x, tool_label, model_label = _header_controls(limit)
+    if _m_click and y == 1 and tool_x is not None and tool_x <= x < tool_x + _disp_width(tool_label):
+        _MODEL_MENU = False
+        _toggle_tool_choice()
+        return
     if not _model_menu_enabled():
         _MODEL_MENU = False
     if _MODEL_MENU and _m_click:
@@ -977,13 +1023,12 @@ def _handle_mouse(event=None):
         idx = y - 3
         if 0 <= idx < len(opts) and 2 <= x <= 2 + max(len(o) for o in opts) + 6:
             _set_model(opts[idx])
-            _rows_append((_time_label(), "SYSTEM", f"Model → {getattr(sys.modules.get('__main__'), 'MODEL', '?')}", "cyan", False, 0, None))
+            _rows_append((_time_label(), "SYSTEM", f"Model → {_MODEL}", "cyan", False, 0, None))
         _MODEL_MENU = False
         return
-    if _m_click and y == 1 and 2 <= x < 2 + 7 + len(_MODEL) + 2 and _model_menu_enabled():
+    if _m_click and y == 1 and 2 <= x < 2 + _disp_width(model_label) and _model_menu_enabled():
         _MODEL_MENU = True
         return
-    limit = min(width - 1, _MAX_WIDTH)
     layout = _pin_layout(limit)
     left_width = layout[0] if layout else limit
     top, bottom = 3, height - 5
@@ -1162,6 +1207,7 @@ def _handle_mouse(event=None):
 
 def _handle_key(key):
     global _COMPOSER, _CURSOR, _SCROLL, _HISTORY_INDEX, _PIN_VISIBLE, _PIN_SCROLL
+    global _PIN_DESIRED_WIDTH
     if key == curses.KEY_MOUSE:
         _handle_mouse()
         return
@@ -1231,6 +1277,16 @@ def _handle_key(key):
         _PIN_SCROLL = max(0, _PIN_SCROLL - max(3, _SCREEN.getmaxyx()[0] // 2))
     elif key == curses.KEY_F4:
         _PIN_SCROLL += max(3, _SCREEN.getmaxyx()[0] // 2)
+    elif key in (curses.KEY_F5, curses.KEY_F6):
+        # Move the divider left/right by five columns, starting from its
+        # actual displayed position (which may be clamped by terminal size).
+        height, width = _SCREEN.getmaxyx()
+        limit = min(width - 1, _MAX_WIDTH)
+        layout = _pin_layout(limit)
+        if height >= 9 and layout:
+            side = layout[3] + 1
+            delta = 5 if key == curses.KEY_F5 else -5
+            _PIN_DESIRED_WIDTH = max(26, min(limit - 60, side + delta))
     elif key == curses.KEY_PPAGE:
         _SCROLL += max(3, _SCREEN.getmaxyx()[0] - 10)
     elif key == curses.KEY_NPAGE:
@@ -1427,8 +1483,12 @@ def _render():
         phase = f"THINKING {time.monotonic() - _PHASE_START:.0f}s"
     phase_color = "violet" if _PHASE == "THINKING" else "green" if _PHASE == "READY" else "yellow"
     _put(0, max(35, limit - len(phase) - 3), phase, _attr(phase_color, True))
-    _put(1, 2, f"MODEL  {_MODEL}" + ((" ▴" if _MODEL_MENU else " ▾") if _model_menu_enabled() else ""), _attr("blue"), max(5, limit - 27))
-    _put(1, max(2, limit - 22), f"SESSION {_SESSION[:8]}", _attr("muted"))
+    session_x, tool_x, tool_label, model_label = _header_controls(limit)
+    _put(1, 2, model_label, _attr("blue"))
+    if tool_x is not None:
+        _put(1, tool_x, tool_label, _attr("blue"), limit - tool_x)
+    if session_x is not None:
+        _put(1, session_x, f"SESSION {_SESSION[:8]}", _attr("muted"))
     _put(2, 0, "─" * limit, _attr("cyan"))
 
     # Log pane: content as well as labels is colored, according to event kind.
@@ -1554,7 +1614,7 @@ def _render():
     # Dedicated composer below log: never overwritten by output.
     _put(height-4, 0, "─" * limit, _attr("cyan"))
     _put(height-3, 2, "MESSAGE  ❯", _attr("cyan", True))
-    _put(height-3, 17, "Enter send · ↑↓ history · Wheel/PgUp/PgDn logs · F2 panel · F3/F4 panel scroll · Left-drag select · Drag separator resize · Right-click copy/paste",
+    _put(height-3, 17, "Enter send · ↑↓ history · PgUp/Dn logs · Panel: F2 toggle, F3/4 scroll, F5/6 resize · Right-click copy/paste",
          _attr("muted"), max(1, limit - 17))
     _put(height-2, 2, "❯", _attr("yellow", True))
     composer_width = max(1, limit - 6)

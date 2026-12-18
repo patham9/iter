@@ -3,7 +3,6 @@ import inspect
 import json
 import os
 import sys
-import openai
 import time
 import importlib.util
 import signal
@@ -19,7 +18,6 @@ from pathlib import Path
 # 0. Configuration:
 # --------------------------------------------------------------------
 MAX_MEMORY_CHARS = int(os.getenv("MAX_MEMORY_CHARS", "3000"))
-LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "600"))
 KEEP_REASONING_IN_EPISODE = os.getenv("KEEP_REASONING_IN_EPISODE", "True") == "True"
 PRINT_CALLS = os.getenv("PRINT_CALLS", "False") == "True"
 MAX_TOOL_CALLS = int(os.getenv("MAX_TOOL_CALLS", "10"))
@@ -33,17 +31,11 @@ RETURN_VALUE_PRESERVE = int(os.getenv("RETURN_VALUE_PRESERVE", "0"))
 RETURN_VALUE_PRESERVE_MESSAGES = int(os.getenv("RETURN_VALUE_PRESERVE_MESSAGES", "10"))
 IMAGE_PRESERVE_MESSAGES = int(os.getenv("IMAGE_PRESERVE_MESSAGES", "10"))
 DEFAULT_DELAY = float(os.getenv("DEFAULT_DELAY", "0"))
-MAX_TOKENS = int(os.getenv("MAX_TOKENS", "5000"))
 INIT_WAIT = float(os.getenv("INIT_WAIT", "10"))
 MAX_TOOLS = int(os.getenv("MAX_TOOLS", "30"))
 MAX_CONTEXT_TRANSFORMATIONS = int(os.getenv("MAX_CONTEXT_TRANSFORMATIONS", "30"))
 MAX_TOOL_DESCRIPTION_CHARS = int(os.getenv("MAX_TOOL_DESCRIPTION_CHARS", "500"))
 DYNAMIC_TIMEOUT = float(os.getenv("DYNAMIC_TIMEOUT", "5"))
-MODEL = os.getenv("LLM_MODEL", "mlx-community/gemma-4-26b-a4b-it-4bit")
-BACKUP_MODEL = os.getenv("LLM_BACKUP_MODEL", "")
-BASE_URL = os.getenv("BASE_URL", "http://192.168.64.1:2277/v1")
-API_KEY = os.getenv("AI_API_KEY", "dummy")
-TOOL_CHOICE = os.getenv("TOOL_CHOICE", "auto")
 
 # --------------------------------------------------------------------
 # 1. Dynamic execution:
@@ -279,7 +271,7 @@ try:
 except FileNotFoundError:
     experience = []
 SESSION_ID = str(uuid.uuid4())
-client = openai.OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=LLM_TIMEOUT, max_retries=0, default_headers={"X-APC-Tenant": "iter", "x-session-id": SESSION_ID})
+client = utils.create_client(SESSION_ID)
 time.sleep(INIT_WAIT)
 Path("memory").mkdir(exist_ok=True)
 Path("transformations").mkdir(exist_ok=True)
@@ -287,7 +279,7 @@ channel_errors = []
 post_task_mode, autonomous_steps, new_burst, pending_event_append = False, 0, True, ([], False)
 cleanup_interval = MAX_EXPERIENCE_SIZE - RETAIN_EXPERIENCE_SIZE
 cleanup_bucket = -1  # clean once after a restart; the loop then records the bucket from the loaded length
-tui.header(MODEL, SESSION_ID, len(experience)) # Starts Terminal UI
+tui.header(utils.MODEL, SESSION_ID, len(experience)) # Starts Terminal UI
 while True:
     current_bucket = len(experience) // cleanup_interval
     if current_bucket > cleanup_bucket:
@@ -369,9 +361,9 @@ while True:
                 request_messages += [{"role": "user", "content": transformation_error}]
             tui.llm_start()
             started = time.monotonic()
-            response, used_model = utils.chat_completion(client, MODEL, BACKUP_MODEL, messages=request_messages, tools=request_tools, tool_choice=TOOL_CHOICE, max_tokens=MAX_TOKENS, extra_body={ "enable_thinking": True})
-            if used_model != MODEL:
-                tui.warning("BACKUP !", f"{MODEL} refused; used LLM_BACKUP_MODEL {used_model}")
+            response, used_model = utils.chat_completion(client, messages=request_messages, tools=request_tools)
+            if used_model != utils.MODEL:
+                tui.warning("BACKUP !", f"{utils.MODEL} refused; used LLM_BACKUP_MODEL {used_model}")
             tui.llm_complete(time.monotonic() - started, response)
             message = response.choices[0].message
             if message.content:
