@@ -46,7 +46,7 @@ Commonly used settings:
 | `AI_API_KEY` | `dummy` | API key (set your real key for OpenRouter) |
 | `LLM_TIMEOUT` | `600` | Inference request timeout in seconds |
 | `MAX_TOKENS` | `20000` | Maximum generated tokens per request |
-| `TOOL_CHOICE` | `auto` | Tool selection mode; the terminal UI can toggle between `auto` and `required` by clicking the TOOLS label |
+| `TOOL_CHOICE` | `required` | Tool selection mode; the terminal UI can toggle between `auto` and `required` by clicking the TOOLS label |
 
 Stop the agent with `Ctrl+C`.
 
