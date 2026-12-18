@@ -38,10 +38,15 @@ Commonly used settings:
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_MODEL` | `mlx-community/gemma-4-26b-a4b-it-4bit` | Primary model |
-| `LLM_BACKUP_MODEL` | (none) | Used if the primary model refuses a request |
-| `BASE_URL` | `http://192.168.64.1:2277/v1` | API endpoint URL |
-| `AI_API_KEY` | `dummy` | API key |
+| `LLM_MODEL` | `google/gemma-4-26b-a4b-it` on OpenRouter; `mlx-community/gemma-4-26b-a4b-it-4bit` otherwise | Primary model |
+| `LLM_BACKUP_MODEL` | (none) | Used if the primary model refuses a request or encounters an API error |
+| `LLM_PROVIDER` | `auto` | Optional OpenRouter provider or endpoint slug for the primary model |
+| `LLM_BACKUP_PROVIDER` | `auto` | Independent OpenRouter provider or endpoint slug for the backup model |
+| `BASE_URL` | `https://openrouter.ai/api/v1` | API endpoint URL |
+| `AI_API_KEY` | `dummy` | API key (set your real key for OpenRouter) |
+| `LLM_TIMEOUT` | `600` | Inference request timeout in seconds |
+| `MAX_TOKENS` | `5000` | Maximum generated tokens per request |
+| `TOOL_CHOICE` | `auto` | Tool selection mode; the terminal UI can toggle between `auto` and `required` by clicking the TOOLS label |
 
 Stop the agent with `Ctrl+C`.
 
@@ -78,7 +83,7 @@ When run in an interactive terminal, Iter opens a full-screen console. It uses o
 
 The right-hand panel shows information that should stay visible, such as the current task, progress or live statistics. The agent updates it with the `tui_panel` tool, and colour is supported. The panel is for display only: its contents are not added to the agent's context or memory. It is saved to `.iter-ui-pin.json`, so it survives restarts.
 
-`F2` shows or hides the panel, `F3`/`F4` scroll it, and dragging the separator changes its width. Set `ITER_PIN_PANEL=0` to turn the panel off.
+`F2` shows or hides the panel, `F3`/`F4` scroll it, and `F5`/`F6` move the separator left/right by five columns. You can also drag the separator with the mouse. Set `ITER_PIN_PANEL=0` to turn the panel off.
 
 ### Sliders
 
