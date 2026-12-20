@@ -14,10 +14,9 @@ def _exists(path):
     except OSError:
         return False
 
-DESCRIPTION = "Append last 10 transcript lines to system message."
-
+NUM_LINES = int(os.getenv("TRANSCRIPT_APPEND_NUM_LINES", "10"))
+DESCRIPTION = "Append last " + str(NUM_LINES) + " transcript lines to system message."
 TRANSCRIPT_PATH = str(Path(__file__).resolve().parent.parent / "transcript.txt")
-NUM_LINES = 10
 
 def transform(messages, tools):
     try:
