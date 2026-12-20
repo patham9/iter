@@ -1,5 +1,4 @@
 import os
-import openai
 
 # --------------------------------------------------------------------
 # LLM configuration, routing and refusal fallback:
@@ -9,7 +8,7 @@ import openai
 # --------------------------------------------------------------------
 BASE_URL = os.getenv("BASE_URL", "https://openrouter.ai/api/v1")
 API_KEY = os.getenv("AI_API_KEY", "dummy")
-LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "600"))
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "500"))
 MODEL = os.getenv("LLM_MODEL", "qwen/qwen4-35b-a3b")
 BACKUP_MODEL = os.getenv("LLM_BACKUP_MODEL", "")
 PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip()
@@ -18,6 +17,7 @@ MAX_TOKENS = int(os.getenv("MAX_TOKENS", "20000"))
 TOOL_CHOICE = os.getenv("TOOL_CHOICE", "required")
 
 def create_client(session_id):
+    import openai  # imported here, not at module level: the per-call tool/channel/transformation workers never need it
     return openai.OpenAI(
         api_key=API_KEY, base_url=BASE_URL, timeout=LLM_TIMEOUT, max_retries=0,
         default_headers={"X-APC-Tenant": "iter", "x-session-id": session_id},

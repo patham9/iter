@@ -21,13 +21,14 @@ MAX_MEMORY_CHARS = int(os.getenv("MAX_MEMORY_CHARS", "3000"))
 KEEP_REASONING_IN_EPISODE = os.getenv("KEEP_REASONING_IN_EPISODE", "True") == "True"
 PRINT_CALLS = os.getenv("PRINT_CALLS", "False") == "True"
 MAX_TOOL_CALLS = int(os.getenv("MAX_TOOL_CALLS", "10"))
-MAX_TOOL_OUTPUT_CHARS = int(os.getenv("MAX_TOOL_OUTPUT_CHARS", "5000"))
+MAX_TOOL_OUTPUT_CHARS = int(os.getenv("MAX_TOOL_OUTPUT_CHARS", "100000"))
+MAX_EXPERIENCE_CHARS = int(os.getenv("MAX_EXPERIENCE_CHARS", "1000000"))
 MAX_EXPERIENCE_SIZE = int(os.getenv("MAX_EXPERIENCE_SIZE", "100"))
 RETAIN_EXPERIENCE_SIZE = int(os.getenv("RETAIN_EXPERIENCE_SIZE", "30"))
 MAX_FAST_STEPS = int(os.getenv("MAX_FAST_STEPS", "20"))
 SLOW_STEP_DELAY = int(os.getenv("SLOW_STEP_DELAY", "1"))
 ERROR_RECOVERY_TIME = float(os.getenv("ERROR_RECOVERY_TIME", "1"))
-RETURN_VALUE_PRESERVE = int(os.getenv("RETURN_VALUE_PRESERVE", "0"))
+RETURN_VALUE_PRESERVE = int(os.getenv("RETURN_VALUE_PRESERVE", str(MAX_TOOL_OUTPUT_CHARS + 100)))  # + room for the "Step ...: " prefix and " [TRUNCATED]": nothing gets cut
 RETURN_VALUE_PRESERVE_MESSAGES = int(os.getenv("RETURN_VALUE_PRESERVE_MESSAGES", "10"))
 IMAGE_PRESERVE_MESSAGES = int(os.getenv("IMAGE_PRESERVE_MESSAGES", "10"))
 DEFAULT_DELAY = float(os.getenv("DEFAULT_DELAY", "0"))
@@ -35,7 +36,7 @@ INIT_WAIT = float(os.getenv("INIT_WAIT", "10"))
 MAX_TOOLS = int(os.getenv("MAX_TOOLS", "30"))
 MAX_CONTEXT_TRANSFORMATIONS = int(os.getenv("MAX_CONTEXT_TRANSFORMATIONS", "30"))
 MAX_TOOL_DESCRIPTION_CHARS = int(os.getenv("MAX_TOOL_DESCRIPTION_CHARS", "500"))
-DYNAMIC_TIMEOUT = float(os.getenv("DYNAMIC_TIMEOUT", "5"))
+DYNAMIC_TIMEOUT = float(os.getenv("DYNAMIC_TIMEOUT", "180"))
 
 # --------------------------------------------------------------------
 # 1. Dynamic execution:
@@ -57,7 +58,7 @@ def dynamic_worker():
             description = str(module.DESCRIPTION)
             if len(description) > MAX_TOOL_DESCRIPTION_CHARS:
                 description = description[:MAX_TOOL_DESCRIPTION_CHARS] + " [DESCRIPTION TRUNCATED]"
-            result = {"description": description, "parameters": [parameter.name for parameter in parameters]}
+            result = {"description": description, "parameters": [parameter.name for parameter in parameters if parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)]}
         else:
             callback = getattr(module, function)
             kwargs = payload.get("kwargs", {})
@@ -238,6 +239,9 @@ def load_transformation_descriptions():
             entries.append(f"{path.stem}: [DESCRIPTION MISSING]")
     return "\n".join(entries), active_paths, max(0, len(paths) - MAX_CONTEXT_TRANSFORMATIONS)
 
+def load_channel_names():
+    return "\n".join(path.stem for path in sorted(Path("channels").glob("*.py")) if not path.name.startswith("_"))
+
 def apply_transformation(messages, tools, paths):
     errors = []
     for path in paths:
@@ -301,6 +305,11 @@ while True:
     if len(experience) >= MAX_EXPERIENCE_SIZE:
         experience = experience[-RETAIN_EXPERIENCE_SIZE:]
         cleanup_bucket = len(experience) // cleanup_interval
+    sizes = [len(json.dumps(message, ensure_ascii=False)) for message in experience]
+    total, drop = sum(sizes), 0
+    while total > MAX_EXPERIENCE_CHARS and drop < len(experience) - 1:  # kick out oldest messages beyond the character budget
+        total, drop = total - sizes[drop], drop + 1
+    experience = experience[drop:]
     while experience and experience[0].get("role") == "tool":
         experience = experience[1:]
     history_checkpoint = len(experience) #before user input
@@ -354,7 +363,7 @@ while True:
             if diff > 0:
                 tui.warning("MEMORY !", f"Capacity exceeded by {diff} characters")
                 temporary_message += [{"role": "user", "content": f"[MEMORY FOLDER TOTAL CHARACTER CAPACITY BY FILES NOT BEGINNING WITH _ EXCEEDED BY {diff} CHARS. FIX THIS FIRST.]"}]
-            request_messages = [{"role": "system", "content": "prompt.txt:\n" + open("prompt.txt", encoding="utf-8", errors="replace").read().strip() + "\n\n./transformations/:\n" + TRANSFORMATIONS + "\n\n" + MEMORY}] + experience + temporary_message
+            request_messages = [{"role": "system", "content": "prompt.txt:\n" + open("prompt.txt", encoding="utf-8", errors="replace").read().strip() + "\n\n./channels/:\n" + load_channel_names() + "\n\n./transformations/:\n" + TRANSFORMATIONS + "\n\n" + MEMORY}] + experience + temporary_message
             request_messages, request_tools, transformation_error = apply_transformation(request_messages, TOOLS, active_transformations)
             if transformation_error:
                 tui.error("XFORM !", transformation_error)

@@ -44,7 +44,7 @@ Commonly used settings:
 | `LLM_BACKUP_PROVIDER` | `auto` | Independent OpenRouter provider or endpoint slug for the backup model |
 | `BASE_URL` | `https://openrouter.ai/api/v1` | API endpoint URL |
 | `AI_API_KEY` | `dummy` | API key (set your real key for OpenRouter) |
-| `LLM_TIMEOUT` | `600` | Inference request timeout in seconds |
+| `LLM_TIMEOUT` | `500` | Inference request timeout in seconds |
 | `MAX_TOKENS` | `20000` | Maximum generated tokens per request |
 | `TOOL_CHOICE` | `required` | Tool selection mode; the terminal UI can toggle between `auto` and `required` by clicking the TOOLS label |
 
