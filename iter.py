@@ -194,8 +194,8 @@ def slow_wait_for_input(experience, channel_errors):
         time.sleep(1)
         received, user_task = receive(experience, channel_errors)
         events.extend(received)
-        if user_task:
-            return events, True
+        if received:  # wake on any event: user tasks and non-task channel results (e.g. a finished job)
+            return events, user_task
     return events, False
 
 def save_experience(experience):
@@ -325,6 +325,8 @@ while True:
             experience.extend(prefix_message(event, timestamp) for event in event_append)
             save_experience(experience)
             pending_event_append = ([], False)
+        if event_append and not user_task:
+            new_burst = False  # non-task channel result (user_task False): continue the current job instead of treating it as completed
         if user_task:
             autonomous_steps, new_burst, post_task_mode = 0, False, False
             base_temporary_message = []
