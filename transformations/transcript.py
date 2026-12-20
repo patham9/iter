@@ -15,11 +15,12 @@ def _exists(path):
     except OSError:
         return False
 
-DESCRIPTION = "Maintains transcript of textual communication messages only (last 10, shown by append_last_transcript_lines)."
+
+MAX_LINES = int(os.getenv("TRANSCRIPT_LOG_NUM_LINES", "10"))
+DESCRIPTION = "Maintains transcript of textual communication messages only (last " + str(MAX_LINES) + ", shown by append_last_transcript_lines)."
 ROOT = Path(__file__).resolve().parent.parent
 LOG_PATH = str(ROOT / "transcript.txt")
 STATE_PATH = str(ROOT / ".transcript_state")
-MAX_LINES = 10
 
 CONTROL_PATTERNS = [
     "[NO ADDITIONAL",
