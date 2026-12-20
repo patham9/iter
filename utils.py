@@ -115,7 +115,9 @@ def _stream_completion(client, **kwargs):
         message["tool_calls"] = [dict(call, type=call.get("type", "function"), function=dict({"name": "", "arguments": ""}, **call.get("function", {}))) for _, call in sorted(tool_calls.items())]
     if reasoning_details:
         message["reasoning_details"] = [detail for _, detail in sorted(reasoning_details.items())]
-    completion["choices"] = [{"index": 0, "message": message, "finish_reason": finish_reason or "stop"}]
+    if finish_reason is None or finish_reason == "error":
+        raise RuntimeError(f"LLM stream ended without a valid finish_reason ({finish_reason})")
+    completion["choices"] = [{"index": 0, "message": message, "finish_reason": finish_reason}]
     completion["first_token_seconds"] = first_token[0]
     return ChatCompletion.construct(**completion)
 
