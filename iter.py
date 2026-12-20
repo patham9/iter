@@ -338,8 +338,6 @@ while True:
             save_experience(experience)
             pending_event_append = ([], False)
             save_loop_state()
-        if event_append and not user_task:
-            new_burst = False  # non-task channel result (user_task False): continue the current job instead of treating it as completed
         if user_task:
             autonomous_steps, new_burst, post_task_mode = 0, False, False
             base_temporary_message = []
