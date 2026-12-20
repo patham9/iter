@@ -45,6 +45,7 @@ Commonly used settings:
 | `BASE_URL` | `https://openrouter.ai/api/v1` | API endpoint URL |
 | `AI_API_KEY` | `dummy` | API key (set your real key for OpenRouter) |
 | `LLM_TIMEOUT` | `500` | Inference request timeout in seconds |
+| `LLM_STALL_TIMEOUT` | `120` | Responses are streamed; abort the request when no new chunk arrives for this many seconds |
 | `MAX_TOKENS` | `20000` | Maximum generated tokens per request |
 | `TOOL_CHOICE` | `required` | Tool selection mode; the terminal UI can toggle between `auto` and `required` by clicking the TOOLS label |
 
