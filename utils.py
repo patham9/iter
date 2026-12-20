@@ -10,7 +10,8 @@ import time
 BASE_URL = os.getenv("BASE_URL", "https://openrouter.ai/api/v1")
 API_KEY = os.getenv("AI_API_KEY", "dummy")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "500"))
-LLM_STALL_TIMEOUT = float(os.getenv("LLM_STALL_TIMEOUT", "120"))  # responses are streamed: abort when no new chunk arrives for this long
+LLM_FIRST_TOKEN_TIMEOUT = float(os.getenv("LLM_FIRST_TOKEN_TIMEOUT", "30"))  # responses are streamed: abort when the first token takes longer
+LLM_STALL_TIMEOUT = float(os.getenv("LLM_STALL_TIMEOUT", "10"))  # and when, after the first token, no new chunk arrives for this long
 MODEL = os.getenv("LLM_MODEL", "qwen/qwen4-35b-a3b")
 BACKUP_MODEL = os.getenv("LLM_BACKUP_MODEL", "")
 PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip()
@@ -61,16 +62,23 @@ def _merge_item(item, delta, concatenated):
 
 def _stream_completion(client, **kwargs):
     """Streams the completion and returns it assembled as one ChatCompletion.
-    Streaming lets a stalled request (no new chunk for LLM_STALL_TIMEOUT seconds) be aborted early,
-    while a long generation that keeps producing tokens is never cut off."""
-    import threading
+    Streaming lets a stalled request be aborted early (no first token within LLM_FIRST_TOKEN_TIMEOUT seconds,
+    or no new chunk for LLM_STALL_TIMEOUT seconds after that), while a long generation that keeps producing
+    tokens is never cut off."""
+    import threading, httpx
     from openai.types.chat import ChatCompletion
-    stream = client.chat.completions.create(stream=True, stream_options={"include_usage": True}, **kwargs)
-    last_chunk, stalled, done = [time.monotonic()], threading.Event(), threading.Event()
+    started = time.monotonic()
+    # the read timeout bounds the wait for the response headers; the watchdog below handles the stream itself
+    stream = client.chat.completions.create(stream=True, stream_options={"include_usage": True},
+                                            timeout=httpx.Timeout(LLM_TIMEOUT, read=LLM_FIRST_TOKEN_TIMEOUT), **kwargs)
+    first_token, last_chunk, stalled, done = [None], [started], [None], threading.Event()
     def watchdog():
-        while not done.wait(1):
-            if time.monotonic() - last_chunk[0] > LLM_STALL_TIMEOUT:
-                stalled.set()
+        while not done.wait(0.5):
+            if first_token[0] is None and time.monotonic() - started > LLM_FIRST_TOKEN_TIMEOUT:
+                stalled[0] = f"no first token within {LLM_FIRST_TOKEN_TIMEOUT:.0f}s"
+            elif first_token[0] is not None and time.monotonic() - last_chunk[0] > LLM_STALL_TIMEOUT:
+                stalled[0] = f"no new chunk for {LLM_STALL_TIMEOUT:.0f}s"
+            if stalled[0]:
                 stream.close()  # makes the blocked chunk read in the main thread fail
                 return
     threading.Thread(target=watchdog, daemon=True).start()
@@ -86,6 +94,8 @@ def _stream_completion(client, **kwargs):
             for choice in chunk.choices or []:
                 finish_reason = choice.finish_reason or finish_reason
                 delta = (choice.delta.model_dump() if choice.delta is not None else {})
+                if first_token[0] is None and any(delta.get(key) for key in ("content", "reasoning", "reasoning_content", "refusal", "tool_calls", "reasoning_details")):
+                    first_token[0] = last_chunk[0] - started  # role-only/empty chunks do not count as a token
                 for key in ("content", "reasoning", "reasoning_content", "refusal"):
                     if isinstance(delta.get(key), str):
                         message[key] = message.get(key, "") + delta[key]
@@ -94,18 +104,19 @@ def _stream_completion(client, **kwargs):
                 for detail in delta.get("reasoning_details") or []:
                     _merge_item(reasoning_details.setdefault(detail.get("index") or 0, {}), detail, ("text", "summary", "data"))
     except Exception:
-        if not stalled.is_set():
+        if not stalled[0]:
             raise
     finally:
         done.set()
         stream.close()
-    if stalled.is_set():
-        raise TimeoutError(f"LLM stream stalled: no new chunk for {LLM_STALL_TIMEOUT:.0f}s")
+    if stalled[0]:
+        raise TimeoutError("LLM stream stalled: " + stalled[0])
     if tool_calls:
         message["tool_calls"] = [dict(call, type=call.get("type", "function"), function=dict({"name": "", "arguments": ""}, **call.get("function", {}))) for _, call in sorted(tool_calls.items())]
     if reasoning_details:
         message["reasoning_details"] = [detail for _, detail in sorted(reasoning_details.items())]
     completion["choices"] = [{"index": 0, "message": message, "finish_reason": finish_reason or "stop"}]
+    completion["first_token_seconds"] = first_token[0]
     return ChatCompletion.construct(**completion)
 
 def chat_completion(client, model=None, backup_model=None, **kwargs):
