@@ -1748,6 +1748,9 @@ def llm_complete(duration, response):
         out_tokens = getattr(usage, "completion_tokens", None)
         if in_tokens is not None or out_tokens is not None:
             tokens = f" · tokens {in_tokens or '?'} → {out_tokens or '?'}"
+    first_token = getattr(response, "first_token_seconds", None)
+    if first_token is not None:
+        tokens += f" · first token {first_token:.1f}s"
     try:
         calls = len(response.choices[0].message.tool_calls or [])
     except (AttributeError, IndexError, TypeError):
