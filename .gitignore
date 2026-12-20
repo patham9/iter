@@ -3,6 +3,7 @@ __pycache__/
 
 channels/.runtime/
 experience.json
+loop_state.json
 memory/
 
 *.pid

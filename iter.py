@@ -203,6 +203,11 @@ def save_experience(experience):
         json.dump(experience, file, ensure_ascii=False, indent=2)
     os.replace("experience.tmp", "experience.json")
 
+def save_loop_state():
+    with open("loop_state.tmp", "w", encoding="utf-8") as file:
+        json.dump({"post_task_mode": post_task_mode, "autonomous_steps": autonomous_steps, "new_burst": new_burst, "pending_event_append": pending_event_append}, file, ensure_ascii=False)
+    os.replace("loop_state.tmp", "loop_state.json")
+
 # --------------------------------------------------------------------
 # 3. Dynamic components:
 # --------------------------------------------------------------------
@@ -281,6 +286,13 @@ Path("memory").mkdir(exist_ok=True)
 Path("transformations").mkdir(exist_ok=True)
 channel_errors = []
 post_task_mode, autonomous_steps, new_burst, pending_event_append = False, 0, True, ([], False)
+try: # restore loop state saved alongside experience, so a restart continues where it left off
+    with open("loop_state.json", "r", encoding="utf-8") as file:
+        loop_state = json.load(file)
+    post_task_mode, autonomous_steps, new_burst = loop_state["post_task_mode"], loop_state["autonomous_steps"], loop_state["new_burst"]
+    pending_event_append = tuple(loop_state["pending_event_append"])
+except FileNotFoundError:
+    pass
 cleanup_interval = MAX_EXPERIENCE_SIZE - RETAIN_EXPERIENCE_SIZE
 cleanup_bucket = -1  # clean once after a restart; the loop then records the bucket from the loaded length
 tui.header(utils.MODEL, SESSION_ID, len(experience)) # Starts Terminal UI
@@ -325,6 +337,7 @@ while True:
             experience.extend(prefix_message(event, timestamp) for event in event_append)
             save_experience(experience)
             pending_event_append = ([], False)
+            save_loop_state()
         if event_append and not user_task:
             new_burst = False  # non-task channel result (user_task False): continue the current job instead of treating it as completed
         if user_task:
@@ -428,6 +441,7 @@ while True:
         elif autonomous_steps >= MAX_FAST_STEPS:
             autonomous_steps = 0
             pending_event_append = slow_wait_for_input(experience, channel_errors)
+        save_loop_state()
     except KeyboardInterrupt:
         tui.stopped()
         break
