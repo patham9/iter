@@ -225,16 +225,19 @@ _MODEL_CHOICES = [
     "z-ai/glm-5.2",
     "z-ai/glm-5.3",
     "openai/gpt-5",
+    "qwen/qwen4-35b-a3b",
 ]
 _MODEL_MENU = False
 
 
 def _model_menu_enabled():
-    """Model menu only on OpenRouter when Iter's LLM configuration is loaded."""
+    """Model menu only on OpenRouter and only if the configured model is in the list."""
     llm = sys.modules.get("utils")
     if llm is None or not hasattr(llm, "MODEL"):
         return False
-    return "openrouter.ai" in str(getattr(llm, "BASE_URL", ""))
+    if "openrouter.ai" not in str(getattr(llm, "BASE_URL", "")):
+        return False
+    return str(llm.MODEL) in _MODEL_CHOICES
 
 
 def _model_options():
@@ -253,15 +256,23 @@ def _tool_choice_label():
     llm = sys.modules.get("utils")
     if llm is None or not hasattr(llm, "TOOL_CHOICE"):
         return ""
-    return f"TOOLS {llm.TOOL_CHOICE}"
+    return f"TOOLS {llm.TOOL_CHOICE}" + (" ▴" if _TOOL_MENU else " ▾")
 
 
-def _toggle_tool_choice():
+_TOOL_CHOICES = ["required", "auto"]
+_TOOL_MENU = False
+
+
+def _set_tool_choice(choice):
     llm = sys.modules.get("utils")
-    if llm is None or not hasattr(llm, "TOOL_CHOICE"):
+    if llm is None or not hasattr(llm, "TOOL_CHOICE") or llm.TOOL_CHOICE == choice:
         return
-    llm.TOOL_CHOICE = "auto" if llm.TOOL_CHOICE == "required" else "required"
+    llm.TOOL_CHOICE = choice
     _rows_append((_time_label(), "SYSTEM", f"Tool choice → {llm.TOOL_CHOICE}", "cyan", False, 0, None))
+
+
+def _tool_menu_width():
+    return max(len(o) for o in _TOOL_CHOICES) + 6
 
 
 def _header_controls(limit):
@@ -274,7 +285,7 @@ def _header_controls(limit):
         return session_x, None, "", _take_width(model + arrow, max(5, limit - 27))
     # Reserve the larger toggle label so switching auto/required does not
     # move the model or cause other header elements to overlap.
-    slot = max(_disp_width(label), len("TOOLS required"))
+    slot = max(_disp_width(label), _disp_width("TOOLS required ▾"))
     if 2 + _disp_width(model + arrow) + 2 + slot + 2 > session_x:
         session_x = None
     edge = session_x - 2 if session_x is not None else limit
@@ -1008,13 +1019,19 @@ def _handle_mouse(event=None):
     height, width = _SCREEN.getmaxyx()
     if height < 9 or width < 38:
         return
-    global _MODEL_MENU
+    global _MODEL_MENU, _TOOL_MENU
     _m_click = bool(buttons & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED))
     limit = min(width - 1, _MAX_WIDTH)
     _session_x, tool_x, tool_label, model_label = _header_controls(limit)
     if _m_click and y == 1 and tool_x is not None and tool_x <= x < tool_x + _disp_width(tool_label):
         _MODEL_MENU = False
-        _toggle_tool_choice()
+        _TOOL_MENU = not _TOOL_MENU
+        return
+    if _TOOL_MENU and _m_click:
+        idx = y - 3
+        if tool_x is not None and 0 <= idx < len(_TOOL_CHOICES) and tool_x <= x < tool_x + _tool_menu_width():
+            _set_tool_choice(_TOOL_CHOICES[idx])
+        _TOOL_MENU = False
         return
     if not _model_menu_enabled():
         _MODEL_MENU = False
@@ -1028,6 +1045,7 @@ def _handle_mouse(event=None):
         return
     if _m_click and y == 1 and 2 <= x < 2 + _disp_width(model_label) and _model_menu_enabled():
         _MODEL_MENU = True
+        _TOOL_MENU = False
         return
     layout = _pin_layout(limit)
     left_width = layout[0] if layout else limit
@@ -1211,9 +1229,10 @@ def _handle_key(key):
     if key == curses.KEY_MOUSE:
         _handle_mouse()
         return
-    global _MODEL_MENU
-    if _MODEL_MENU and key == "\x1b":
+    global _MODEL_MENU, _TOOL_MENU
+    if (_MODEL_MENU or _TOOL_MENU) and key == "\x1b":
         _MODEL_MENU = False
+        _TOOL_MENU = False
         return
     if isinstance(key, str):
         if key in ("\n", "\r"):
@@ -1641,6 +1660,15 @@ def _render():
             mark = "●" if o == _MODEL else " "
             _put(3 + i, 2, "│" + f" {mark} {o}".ljust(w - 2)[:w - 2] + "│", _attr("light", o == _MODEL), w)
         _put(3 + len(opts), 2, "└" + "─" * (w - 2) + "┘", _attr("muted"), w)
+    if _TOOL_MENU and tool_x is not None:
+        llm = sys.modules.get("utils")
+        cur = getattr(llm, "TOOL_CHOICE", None)
+        w = _tool_menu_width()
+        _put(2, tool_x, "┌" + "─" * (w - 2) + "┐", _attr("muted"), w)
+        for i, o in enumerate(_TOOL_CHOICES):
+            mark = "●" if o == cur else " "
+            _put(3 + i, tool_x, "│" + f" {mark} {o}".ljust(w - 2)[:w - 2] + "│", _attr("light", o == cur), w)
+        _put(3 + len(_TOOL_CHOICES), tool_x, "└" + "─" * (w - 2) + "┘", _attr("muted"), w)
     try:
         _SCREEN.move(height-2, min(cursor_x, limit - 1))
     except curses.error:

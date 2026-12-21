@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 
 # --------------------------------------------------------------------
@@ -67,16 +68,16 @@ def _stream_completion(client, **kwargs):
     tokens is never cut off."""
     import threading, httpx
     from openai.types.chat import ChatCompletion
-    started = time.monotonic()
+    started_at = time.monotonic()
     # the read timeout bounds the wait for the response headers; the watchdog below handles the stream itself
     stream = client.chat.completions.create(stream=True, stream_options={"include_usage": True},
                                             timeout=httpx.Timeout(LLM_TIMEOUT, read=LLM_FIRST_TOKEN_TIMEOUT), **kwargs)
-    first_token, last_chunk, stalled, done = [None], [started], [None], threading.Event()
+    first_token_delay, last_chunk_at, stalled, done = [None], [started_at], [None], threading.Event()
     def watchdog():
         while not done.wait(0.5):
-            if first_token[0] is None and time.monotonic() - started > LLM_FIRST_TOKEN_TIMEOUT:
+            if first_token_delay[0] is None and time.monotonic() - started_at > LLM_FIRST_TOKEN_TIMEOUT:
                 stalled[0] = f"no first token within {LLM_FIRST_TOKEN_TIMEOUT:.0f}s"
-            elif first_token[0] is not None and time.monotonic() - last_chunk[0] > LLM_STALL_TIMEOUT:
+            elif first_token_delay[0] is not None and time.monotonic() - last_chunk_at[0] > LLM_STALL_TIMEOUT:
                 stalled[0] = f"no new chunk for {LLM_STALL_TIMEOUT:.0f}s"
             if stalled[0]:
                 stream.close()  # makes the blocked chunk read in the main thread fail
@@ -87,15 +88,15 @@ def _stream_completion(client, **kwargs):
     finish_reason = None
     try:
         for chunk in stream:
-            last_chunk[0] = time.monotonic()
+            last_chunk_at[0] = time.monotonic()
             completion.update(id=chunk.id or completion["id"], created=chunk.created or completion["created"], model=chunk.model or completion["model"])
             if chunk.usage is not None:
                 completion["usage"] = chunk.usage.model_dump()
             for choice in chunk.choices or []:
                 finish_reason = choice.finish_reason or finish_reason
                 delta = (choice.delta.model_dump() if choice.delta is not None else {})
-                if first_token[0] is None and any(delta.get(key) for key in ("content", "reasoning", "reasoning_content", "refusal", "tool_calls", "reasoning_details")):
-                    first_token[0] = last_chunk[0] - started  # role-only/empty chunks do not count as a token
+                if first_token_delay[0] is None and any(delta.get(key) for key in ("content", "reasoning", "reasoning_content", "refusal", "tool_calls", "reasoning_details")):
+                    first_token_delay[0] = last_chunk_at[0] - started_at  # role-only/empty chunks do not count as a token
                 for key in ("content", "reasoning", "reasoning_content", "refusal"):
                     if isinstance(delta.get(key), str):
                         message[key] = message.get(key, "") + delta[key]
@@ -118,8 +119,24 @@ def _stream_completion(client, **kwargs):
     if finish_reason is None or finish_reason == "error":
         raise RuntimeError(f"LLM stream ended without a valid finish_reason ({finish_reason})")
     completion["choices"] = [{"index": 0, "message": message, "finish_reason": finish_reason}]
-    completion["first_token_seconds"] = first_token[0]
+    completion["first_token_seconds"] = first_token_delay[0]
     return ChatCompletion.construct(**completion)
+
+def _stream_with_tool_choice_toggle(client, model, provider, kwargs):
+    """One request; if the provider rejects tool_choice (400),
+       switch global TOOL_CHOICE required -> auto (one way)
+       and re-raise (loop shows failure, next step uses new value)."""
+    try:
+        return _stream_completion(client, model=model, **_with_provider(kwargs, provider))
+    except Exception as error:
+        if getattr(error, "status_code", None) != 400 or kwargs["tool_choice"] != "required":
+            raise
+        global TOOL_CHOICE
+        kwargs["tool_choice"] = TOOL_CHOICE = "auto"  # one way only; TUI toggle shows it, next loop step uses it
+        tui = sys.modules.get("tui")  # same lookup tui.py uses for utils; no import, works without TUI
+        if tui is not None:
+            tui.warning("TOOLS", "Tool choice → auto (provider rejected required with 400)")
+        raise
 
 def chat_completion(client, model=None, backup_model=None, **kwargs):
     """Returns (response, used_model). Primary first, backup if no message returned."""
@@ -130,14 +147,14 @@ def chat_completion(client, model=None, backup_model=None, **kwargs):
     kwargs.setdefault("extra_body", {"enable_thinking": True})
     use_backup = bool(backup_model) and backup_model != model
     try:
-        response = _stream_completion(client, model=model, **_with_provider(kwargs, PROVIDER))
+        response = _stream_with_tool_choice_toggle(client, model, PROVIDER, kwargs)
         if not use_backup or not is_refusal(response):
             return response, model
     except Exception as error:
         if not use_backup:
             raise
         try:
-            return _stream_completion(client, model=backup_model, **_with_provider(kwargs, BACKUP_PROVIDER)), backup_model
+            return _stream_with_tool_choice_toggle(client, backup_model, BACKUP_PROVIDER, kwargs), backup_model
         except Exception:
             raise error
-    return _stream_completion(client, model=backup_model, **_with_provider(kwargs, BACKUP_PROVIDER)), backup_model
+    return _stream_with_tool_choice_toggle(client, backup_model, BACKUP_PROVIDER, kwargs), backup_model
