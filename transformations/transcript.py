@@ -71,9 +71,10 @@ def transform(messages, tools):
         for msg in messages:
             if isinstance(msg, dict) and msg.get("role") == "tool":
                 timestamp = _step_timestamp(msg.get("content", ""))
-                if timestamp and msg.get("tool_call_id"):
-                    tool_times[msg.get("tool_call_id")] = timestamp
-                tool_results[msg.get("tool_call_id")] = str(msg.get("content", ""))
+                if tool_id := msg.get("tool_call_id"):
+                    if timestamp:
+                        tool_times[tool_id] = timestamp
+                    tool_results[tool_id] = str(msg.get("content", ""))
 
         for msg in messages:
             if not isinstance(msg, dict):
