@@ -16,7 +16,7 @@ Requirements:
 
 - Python 3 with the [OpenAI Python package](https://github.com/openai/openai-python#installation)
 - Git 2.23 or later
-- An OpenAI-compatible API endpoint, such as [OpenRouter](https://openrouter.ai), OpenAI, or a local server
+- An OpenAI-compatible API endpoint (such as [OpenRouter](https://openrouter.ai), OpenAI, or a local server) or an [eligible ChatGPT plan](CHATGPT.md)
 
 ```sh
 git clone https://github.com/patham9/iter.git
@@ -38,6 +38,7 @@ Commonly used settings:
 
 | Variable | Default | Description |
 |---|---|---|
+| `LLM_BACKEND` | `openai` | Use the default OpenAI-compatible API or opt in to [ChatGPT subscription access](CHATGPT.md) with `chatgpt`. |
 | `LLM_MODEL` | `google/gemma-4-26b-a4b-it` on OpenRouter; `mlx-community/gemma-4-26b-a4b-it-4bit` otherwise | Primary model |
 | `LLM_BACKUP_MODEL` | (none) | Used if the primary model refuses a request or encounters an API error |
 | `LLM_PROVIDER` | `auto` | Optional OpenRouter provider or endpoint slug for the primary model |
