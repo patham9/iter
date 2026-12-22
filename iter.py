@@ -295,7 +295,10 @@ except FileNotFoundError:
     pass
 cleanup_interval = MAX_EXPERIENCE_SIZE - RETAIN_EXPERIENCE_SIZE
 cleanup_bucket = -1  # clean once after a restart; the loop then records the bucket from the loaded length
-tui.header(utils.MODEL, SESSION_ID, len(experience)) # Starts Terminal UI
+tui.header(f"{utils.MODEL} · ChatGPT" if utils.BACKEND == "chatgpt" else utils.MODEL, SESSION_ID, len(experience))
+if utils.BACKEND == "chatgpt":
+    from chatgpt_auth import USAGE
+    tui.status(f"Using ChatGPT plan ({client.account.profile}). Manage usage at {USAGE}")
 while True:
     current_bucket = len(experience) // cleanup_interval
     if current_bucket > cleanup_bucket:

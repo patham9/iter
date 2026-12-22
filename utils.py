@@ -12,7 +12,8 @@ API_KEY = os.getenv("AI_API_KEY", "dummy")
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "500"))
 LLM_FIRST_TOKEN_TIMEOUT = float(os.getenv("LLM_FIRST_TOKEN_TIMEOUT", "30"))  # responses are streamed: abort when the first token takes longer
 LLM_STALL_TIMEOUT = float(os.getenv("LLM_STALL_TIMEOUT", "10"))  # and when, after the first token, no new chunk arrives for this long
-MODEL = os.getenv("LLM_MODEL", "qwen/qwen4-35b-a3b")
+BACKEND = os.getenv("LLM_BACKEND", "openai").strip().lower()
+MODEL = os.getenv("LLM_MODEL", "" if BACKEND == "chatgpt" else "qwen/qwen4-35b-a3b")
 BACKUP_MODEL = os.getenv("LLM_BACKUP_MODEL", "")
 PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip()
 BACKUP_PROVIDER = os.getenv("LLM_BACKUP_PROVIDER", "auto").strip()
@@ -20,6 +21,11 @@ MAX_TOKENS = int(os.getenv("MAX_TOKENS", "20000"))
 TOOL_CHOICE = os.getenv("TOOL_CHOICE", "required")
 
 def create_client(session_id):
+    if BACKEND == "chatgpt":
+        import chatgpt_cli
+        return chatgpt_cli.connect(session_id, LLM_TIMEOUT, MODEL, BACKUP_MODEL)
+    if BACKEND != "openai":
+        raise SystemExit("LLM_BACKEND must be 'openai' (OpenAI-compatible API) or 'chatgpt'.")
     import openai  # imported here, not at module level: the per-call tool/channel/transformation workers never need it
     return openai.OpenAI(
         api_key=API_KEY, base_url=BASE_URL, timeout=LLM_TIMEOUT, max_retries=0,
@@ -125,6 +131,12 @@ def chat_completion(client, model=None, backup_model=None, **kwargs):
     """Returns (response, used_model). Primary first, backup if no message returned."""
     model = MODEL if model is None else model
     backup_model = BACKUP_MODEL if backup_model is None else backup_model
+    if BACKEND == "chatgpt":
+        # Keep plan requests and any fallback on the same subscription.
+        import chatgpt_cli
+        with chatgpt_cli.checked():
+            return client.complete(model, backup_model, messages=kwargs["messages"],
+                                   tools=kwargs.get("tools", []), tool_choice=kwargs.get("tool_choice", TOOL_CHOICE))
     kwargs.setdefault("max_tokens", MAX_TOKENS)
     kwargs.setdefault("tool_choice", TOOL_CHOICE)
     kwargs.setdefault("extra_body", {"enable_thinking": True})

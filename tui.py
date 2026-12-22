@@ -229,10 +229,14 @@ _MODEL_CHOICES = [
 _MODEL_MENU = False
 
 
+def _chatgpt_enabled():
+    return getattr(sys.modules.get("utils"), "BACKEND", None) == "chatgpt"
+
+
 def _model_menu_enabled():
     """Model menu only on OpenRouter when Iter's LLM configuration is loaded."""
     llm = sys.modules.get("utils")
-    if llm is None or not hasattr(llm, "MODEL"):
+    if llm is None or not hasattr(llm, "MODEL") or _chatgpt_enabled():
         return False
     return "openrouter.ai" in str(getattr(llm, "BASE_URL", ""))
 
@@ -1746,7 +1750,9 @@ def llm_complete(duration, response):
     if usage is not None:
         in_tokens = getattr(usage, "prompt_tokens", None)
         out_tokens = getattr(usage, "completion_tokens", None)
-        if in_tokens is not None or out_tokens is not None:
+        if _chatgpt_enabled():
+            tokens = f" · tokens {in_tokens} → {out_tokens} · {usage.prompt_tokens_details.cached_tokens} cached input"
+        elif in_tokens is not None or out_tokens is not None:
             tokens = f" · tokens {in_tokens or '?'} → {out_tokens or '?'}"
     first_token = getattr(response, "first_token_seconds", None)
     if first_token is not None:
