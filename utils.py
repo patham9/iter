@@ -123,19 +123,23 @@ def _stream_completion(client, **kwargs):
     return ChatCompletion.construct(**completion)
 
 def _stream_with_tool_choice_toggle(client, model, provider, kwargs):
-    """One request; if the provider rejects tool_choice (400),
+    """One request; if the provider rejects tool_choice (400 naming tool_choice + a rejection phrase),
        switch global TOOL_CHOICE required -> auto (one way)
        and re-raise (loop shows failure, next step uses new value)."""
     try:
         return _stream_completion(client, model=model, **_with_provider(kwargs, provider))
     except Exception as error:
-        if getattr(error, "status_code", None) != 400 or kwargs["tool_choice"] != "required":
+        msg = str(error).lower().replace("\\", "")  # includes metadata.raw / previous_errors; drop JSON escapes
+        if (getattr(error, "status_code", None) != 400 or 
+            kwargs["tool_choice"] != "required" or 
+            "tool_choice" not in msg or 
+            not any(m in msg for m in ("not supported", "unsupported", "does not support", "only support", '"any"', "must either be"))):
             raise
         global TOOL_CHOICE
         kwargs["tool_choice"] = TOOL_CHOICE = "auto"  # one way only; TUI toggle shows it, next loop step uses it
         tui = sys.modules.get("tui")  # same lookup tui.py uses for utils; no import, works without TUI
         if tui is not None:
-            tui.warning("TOOLS", "Tool choice → auto (provider rejected required with 400)")
+            tui.warning("TOOLS", "Tool choice → auto (provider rejected tool_choice=required)")
         raise
 
 def chat_completion(client, model=None, backup_model=None, **kwargs):
