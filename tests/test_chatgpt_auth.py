@@ -177,6 +177,37 @@ class Authentication(unittest.TestCase):
                 self.account.access_token()
         self.assertEqual(self.account.read(), {"client_id": "issued", "subject": "alice"})
 
+    def test_expired_token_refresh_recovers_before_inference(self):
+        from chatgpt_provider import ChatGPT
+
+        self.save_session(expires_at=0)
+        event = {"type": "response.completed", "response": {"id": "resp", "model": "demo", "output": []}}
+
+        def infer(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer fresh")
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                  content=f"data: {json.dumps(event)}\n\n")
+
+        delays = []
+
+        def wait(seconds):
+            self.assertFalse(self.account.lock.is_locked)
+            self.assertEqual(self.account.read()["session"]["refresh_token"], "refresh")
+            delays.append(seconds)
+            self.assertLessEqual(len(delays), 3)
+
+        responses = [httpx.ConnectError("private"), httpx.Response(503), token(refresh_token={"bad": True}),
+                     token(access_token="fresh", refresh_token="rotated")]
+        with httpx.Client(transport=httpx.MockTransport(infer)) as http, \
+             patch.object(auth.httpx, "post", side_effect=responses) as post, \
+             patch("chatgpt_provider.time.sleep", wait), patch("sys.stderr", new_callable=io.StringIO) as log:
+            client = ChatGPT(self.account, "session", http_client=http)
+            post.assert_not_called()
+            client.complete("demo", "", messages=[], tools=[], tool_choice="auto")
+        self.assertEqual(delays, [1, 2, 4])
+        self.assertEqual(self.account.read()["session"]["refresh_token"], "rotated")
+        self.assertNotIn("private", log.getvalue())
+
     def test_logout_revokes_and_retains_registration(self):
         self.save_session()
         with patch.object(auth, "_post", return_value=httpx.Response(200)) as post:

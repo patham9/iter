@@ -21,6 +21,7 @@ def run_with_fake_server():
     def handle(transport, request):
         body = json.loads(request.content)
         assert request.headers["Authorization"] in {"Bearer test-api-key", "Bearer test-access-token"}
+        first = not Path("requests.jsonl").exists()
         with open("requests.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"url": str(request.url), "key": request.headers["Authorization"],
                                 "menu": sys.modules["tui"]._model_menu_enabled(), "body": body}) + "\n")
@@ -49,6 +50,10 @@ def run_with_fake_server():
                                 "arguments": "{}", "call_id": "c1"}],
                     "usage": {"input_tokens": 17, "output_tokens": 9, "input_tokens_details": {"cached_tokens": 7}}}
         event = {"type": "response.completed", "response": response}
+        if first:
+            # An item can finish even when the response stream ends prematurely.
+            event = {"type": "response.output_item.done", "output_index": 0,
+                     "item": dict(response["output"][0], call_id="interrupted_call")}
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
                               content=f"data: {json.dumps(event)}\n\n")
 
@@ -92,8 +97,8 @@ class IterCLI(unittest.TestCase):
             'def receive(experience):\n    return None if experience else "Please record one step"\n')
         (self.workspace / "tools").mkdir()
         (self.workspace / "tools" / "record.py").write_text(
-            'from pathlib import Path\nDESCRIPTION = "Record a step"\n'
-            'def run():\n    Path("executed").write_text("done")\n    return "recorded"\n')
+            'DESCRIPTION = "Record a step"\n'
+            'def run():\n    with open("executed", "a") as f:\n        f.write("done")\n    return "recorded"\n')
 
     def requests(self):
         history = (self.workspace / "experience.json").read_text()
@@ -122,8 +127,8 @@ class IterCLI(unittest.TestCase):
         self.assertFalse((self.workspace / "requests.jsonl").exists())
 
     def test_chatgpt_plan_loop(self):
-        # Force history rollover before the second request, with the default API
-        # endpoint and a backup configured. Both requests must stay on the plan.
+        # Retry the interrupted first turn, then force history rollover before
+        # the next turn. All requests must stay on the plan despite the backup.
         del self.env["BASE_URL"]
         self.env.update(MAX_EXPERIENCE_SIZE="3", RETAIN_EXPERIENCE_SIZE="2", LLM_BACKUP_MODEL="backup",
                         LLM_PROVIDER="example", LLM_BACKUP_PROVIDER="other")
@@ -138,7 +143,11 @@ class IterCLI(unittest.TestCase):
         self.assertIn("settings/usage", result.stderr)
         self.assertIn("demo · ChatGPT · session", result.stdout)
         self.assertIn("tokens 17 → 9 · 7 cached input", result.stdout)
-        first, second = self.requests()
+        interrupted, first, second = self.requests()
+        self.assertEqual(interrupted, first)
+        self.assertEqual(first["body"]["model"], "demo")
+        self.assertEqual((self.workspace / "executed").read_text(), "done")
+        self.assertNotIn("interrupted_call", (self.workspace / "experience.json").read_text())
         for request in (first, second):
             self.assertFalse(request["menu"])
             self.assertEqual(request["url"], "https://api.openai.com/v1/responses")

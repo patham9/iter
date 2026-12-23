@@ -46,8 +46,20 @@ checkouts if you want to keep conversations apart.
 - `LLM_BACKUP_MODEL` can select another model on the same plan after a refusal
   or empty response. Plan errors stop the run without switching to API billing.
 - `TOOL_CHOICE` defaults to `required`. The terminal toggle works on this backend.
-- `LLM_TIMEOUT` controls the request timeout. The first-token and stall timers
+- `LLM_TIMEOUT` controls the timeout per attempt. The first-token and stall timers
   apply only to the default Chat Completions backend.
+
+Iter retries the same inference after interrupted streams, network failures,
+temporary rate limits and unrecognized service errors. It waits 1, 2, 4 and 8
+seconds, then 15 seconds between attempts until success or interruption.
+A longer `Retry-After` header takes precedence. Each new inference starts with
+a fresh retry schedule. Only a completed response can trigger local tools.
+Interrupted generations may still count toward plan usage.
+
+An HTTP 401 prompts one credential refresh. Repeated rejection, invalid requests,
+permission errors and explicit quota exhaustion stop the run. An HTTP 429
+without a recognized permanent error code is retried. The separate `models`
+command makes at most three attempts.
 
 The adapter uses the [streaming Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 with `store=false`. It ignores API keys, `BASE_URL`, provider routing and

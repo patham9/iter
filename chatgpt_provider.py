@@ -1,16 +1,24 @@
 """Translate Iter's chat messages and dynamic tools to ChatGPT plan Responses."""
 
+from email.utils import parsedate_to_datetime
 import re
+import sys
 import time
 
 import httpx
 import openai
 from openai.types.chat import ChatCompletion
 
+import tui
 import utils
-from chatgpt_auth import ChatGPTError, RESOURCE, USAGE
+from chatgpt_auth import ChatGPTError, RetryableChatGPTError, RESOURCE, USAGE
 
 NAMESPACE = "iter"
+USAGE_LIMIT = "subscription_sharing_usage_limit_exceeded"
+INVALID_REQUEST_CODES = (
+    "subscription_sharing_unsupported_capability", "model_not_found", "unsupported_model",
+    "invalid_request_error", "validation_error", "unsupported_parameter", "context_length_exceeded",
+)
 
 
 def _parts(content):
@@ -72,11 +80,11 @@ def _tools(tools):
 def _completion(response, items):
     calls, text, refusals, reasoning = [], [], [], []
     for item in items:
-        if item.get("status") in ("in_progress", "incomplete"):
-            raise ChatGPTError("ChatGPT returned an unfinished output item.")
+        if item.get("status", "completed") != "completed":
+            raise RetryableChatGPTError("ChatGPT returned an unfinished output item.")
         if item["type"] == "function_call":
             if item.get("namespace") not in (None, NAMESPACE):
-                raise ChatGPTError("ChatGPT returned a tool from an unknown namespace.")
+                raise RetryableChatGPTError("ChatGPT returned a tool from an unknown namespace.")
             calls.append({"type": "function", "id": item["call_id"],
                           "function": {"name": item["name"], "arguments": item["arguments"]}})
         elif item["type"] == "message":
@@ -107,47 +115,74 @@ def _completion(response, items):
                           choices=[{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}])
 
 
+def _identifier(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,128}", value) else None
+
+
 def _failure(error, status=None, request_id=None):
     # Some admission errors contain free-form text instead of an API error object.
     # Report only structured identifiers, never response bodies or request headers.
     details = [f"HTTP {status}"] if status else []
     if not isinstance(error, dict):
         error = {}
-    for value in (error.get("code"), error.get("param"), request_id):
-        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,128}", value):
+    code = error.get("code") or error.get("type")
+    for value in (code, error.get("param"), request_id):
+        if _identifier(value):
             details.append(value)
     reason = ", ".join(details) or "unknown error"
-    if status == 429 or error.get("code") == "subscription_sharing_usage_limit_exceeded":
+    if code in (USAGE_LIMIT, "insufficient_quota"):
         hint = f"Check your ChatGPT usage at {USAGE}."
-    elif status in (401, 403):
+    elif status in (401, 403) or code in ("invalid_api_key", "insufficient_permissions"):
         hint = "Check your account and ChatGPT plan permissions."
-    elif status == 400:
+    elif status in (400, 422) or code in INVALID_REQUEST_CODES:
         hint = "Check the selected model, reasoning effort and tools."
     else:
-        hint = "Try again later."
+        return RetryableChatGPTError(f"ChatGPT request failed ({reason}).")
     return ChatGPTError(f"ChatGPT request failed ({reason}). {hint}")
+
+
+def _retry_after(value):
+    """Retry-After may specify seconds or an HTTP date."""
+    if not value:
+        return 0
+    if re.fullmatch(r"[0-9]{1,9}", value):
+        return int(value)
+    try:
+        return parsedate_to_datetime(value).timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
 
 
 def _read_stream(stream):
     # Some streams provide the items only in output_item.done. Execute nothing
     # until the server confirms completion of the entire response.
     done = {}
-    request_id = stream.response.headers.get("x-request-id")
-    for event in stream:
-        if event.type == "response.output_item.done":
-            done[event.output_index] = event.item.model_dump(exclude_none=True)
-        elif event.type == "response.completed":
-            response = event.response.model_dump(exclude_none=True)
-            if response.get("status", "completed") != "completed" or response.get("error"):
-                raise _failure(response.get("error"), request_id=request_id)
-            items = response.get("output") or [done[i] for i in sorted(done)]
-            return _completion(response, items)
-        elif event.type in ("response.failed", "response.incomplete"):
-            response = event.response.model_dump(exclude_none=True)
-            raise _failure(response.get("error") or {"code": event.type}, request_id=request_id)
-        elif event.type == "error":
-            raise _failure(event.model_dump(), request_id=request_id)
-    raise ChatGPTError("ChatGPT stream ended before response.completed.")
+    request_id = _identifier(stream.response.headers.get("x-request-id")) or "unknown"
+    last_event = "none"
+    try:
+        for event in stream:
+            last_event = _identifier(event.type) or "unknown"
+            if event.type == "response.output_item.done":
+                done[event.output_index] = event.item.model_dump(exclude_none=True)
+            elif event.type == "response.completed":
+                response = event.response.model_dump(exclude_none=True)
+                if response.get("status", "completed") != "completed" or response.get("error"):
+                    raise _failure(response.get("error"))
+                items = response.get("output") or [done[i] for i in sorted(done)]
+                return _completion(response, items)
+            elif event.type in ("response.failed", "response.incomplete"):
+                raise _failure(event.response.model_dump(exclude_none=True).get("error"))
+            elif event.type == "error":
+                raise _failure(event.model_dump())
+        raise RetryableChatGPTError("ChatGPT stream ended before response.completed.")
+    except ChatGPTError as exc:
+        failure = exc
+    except openai.APIError as exc:
+        # The SDK raises directly for some error events instead of yielding them.
+        failure = _failure(exc.body)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
+        failure = RetryableChatGPTError(f"Invalid or interrupted ChatGPT stream ({type(exc).__name__}).")
+    raise type(failure)(f"{failure} Request ID: {request_id}, last event: {last_event}.") from None
 
 
 class ChatGPT:
@@ -155,32 +190,52 @@ class ChatGPT:
         self.account = account
         self.session_id = session_id
         self.effort = effort
-        self.client = openai.OpenAI(api_key=account.access_token(), base_url=RESOURCE, timeout=timeout,
+        # Validate the profile now. Network refresh belongs inside the request retry loop.
+        self.client = openai.OpenAI(api_key=account.access_token(refresh=False), base_url=RESOURCE, timeout=timeout,
                                     max_retries=0, http_client=http_client or httpx.Client(follow_redirects=False))
         self.client.organization = self.client.project = None
 
-    def _request(self, send):
-        token = self.account.access_token()
-        for attempt in range(3):
+    def _request(self, send, *, max_attempts=None):
+        started = time.monotonic()
+        attempt, delay = 0, 1
+        rejected = None
+        while True:
+            attempt += 1
+            exhausted = max_attempts is not None and attempt >= max_attempts
+            retry_after = 0
             try:
+                token = self.account.access_token(rejected=rejected)
                 return send({"Authorization": f"Bearer {token}", "session_id": self.session_id})
+            except RetryableChatGPTError as exc:
+                failure = exc
             except openai.APIStatusError as exc:
-                if exc.status_code == 401 and attempt == 0:
-                    token = self.account.access_token(rejected=token)
+                if exc.status_code == 401 and rejected is None and not exhausted:
+                    rejected = token
                     continue
-                if exc.status_code < 500 or attempt == 2:
-                    raise _failure(exc.body, exc.status_code, exc.request_id) from None
+                failure = _failure(exc.body, exc.status_code, exc.request_id)
+                retry_after = _retry_after(exc.response.headers.get("retry-after"))
             except openai.APIConnectionError:
-                if attempt == 2:
-                    raise ChatGPTError("Cannot reach the ChatGPT inference service.") from None
+                failure = RetryableChatGPTError("Cannot reach the ChatGPT inference service.")
             except openai.APIError as exc:
-                raise _failure(exc.body) from None
-            except (ValueError, TypeError, AttributeError, KeyError, httpx.HTTPError):
-                raise ChatGPTError("Invalid or interrupted ChatGPT response.") from None
-            time.sleep(2 ** attempt)
+                failure = _failure(exc.body)
+            except httpx.HTTPError as exc:
+                failure = RetryableChatGPTError(f"ChatGPT transport error ({type(exc).__name__}).")
+
+            if exhausted or not isinstance(failure, RetryableChatGPTError):
+                raise failure from None
+            wait = max(delay, retry_after)
+            message = (f"Attempt {attempt} failed after {time.monotonic() - started:.0f}s total. "
+                       f"Retrying in {wait:g}s. {failure}")
+            if tui.terminal_ui_active():
+                tui.retry(message)
+            else:
+                print("RETRY", message, file=sys.stderr, flush=True)
+            time.sleep(wait)
+            delay = min(15, delay * 2)
 
     def models(self):
-        catalog = self._request(lambda headers: self.client.get("/models", cast_to=object, options={"headers": headers}))
+        catalog = self._request(lambda headers: self.client.get("/models", cast_to=object, options={"headers": headers}),
+                                max_attempts=3)
         if not isinstance(catalog, dict) or not isinstance(catalog.get("models"), list):
             raise ChatGPTError("Invalid ChatGPT model catalog.")
         return [m["slug"] for m in catalog["models"] if isinstance(m, dict)

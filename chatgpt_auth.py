@@ -32,6 +32,10 @@ class ChatGPTError(Exception):
     """Safe to display. Never include raw token responses or authorization headers."""
 
 
+class RetryableChatGPTError(ChatGPTError):
+    """A service failure that can be retried after releasing the profile lock."""
+
+
 def _write(path, value):
     # A rotating refresh token and its replacement access token must change together.
     fd, name = tempfile.mkstemp(dir=path.parent)
@@ -105,26 +109,28 @@ def _post(endpoint, **fields):
     try:
         return httpx.post(f"{ISSUER}/api/accounts/oauth/{endpoint}", data=fields, timeout=30)
     except httpx.HTTPError:
-        raise ChatGPTError("Cannot reach ChatGPT authentication. Check your network and try again.") from None
+        raise RetryableChatGPTError("Cannot reach ChatGPT authentication. Check your network and try again.") from None
 
 
 def _tokens(client_id, **fields):
     response = _post("token", client_id=client_id, resource=RESOURCE, **fields)
+    failure = ChatGPTError if response.status_code in (400, 401, 403) else RetryableChatGPTError
     try:
         data = response.json()
     except ValueError:
         data = None
     if not isinstance(data, dict):
-        raise ChatGPTError(f"Invalid ChatGPT token response (HTTP {response.status_code}).")
+        raise failure(f"Invalid ChatGPT token response (HTTP {response.status_code}).")
     if not response.is_success or "error" in data:
         if fields["grant_type"] == "refresh_token" and str(data.get("error")) in REVOKED:
             return None
-        raise ChatGPTError(f"ChatGPT token exchange failed (HTTP {response.status_code}). Try signing in again.")
+        raise failure(f"ChatGPT token exchange failed (HTTP {response.status_code}).")
     if (not isinstance(data.get("expires_in"), int) or data["expires_in"] <= 0
             or not isinstance(data.get("access_token"), str) or not data["access_token"]
+            or (data.get("refresh_token") is not None and not isinstance(data["refresh_token"], str))
             or not isinstance(data.get("scope", ""), str)
             or str(data.get("token_type", "")).lower() != "bearer"):
-        raise ChatGPTError("ChatGPT returned incomplete credentials.")
+        raise RetryableChatGPTError("ChatGPT returned incomplete credentials.")
     return data
 
 
@@ -221,13 +227,13 @@ class Account:
         if not isinstance(session.get("refresh_token"), str) or not session["refresh_token"]:
             raise ChatGPTError("Missing refresh token. Run 'python3 chatgpt_cli.py login' again.")
 
-    def access_token(self, *, rejected=None):
+    def access_token(self, *, rejected=None, refresh=True):
         # Re-read under the lock. Another process may have already refreshed this token.
         with self.lock:
             account = self.read()
             session = account.get("session")
             self._check_plan(session)
-            if session["expires_at"] <= time.time() + 120 or session["access_token"] == rejected:
+            if refresh and (session["expires_at"] <= time.time() + 120 or session["access_token"] == rejected):
                 token = _tokens(account["client_id"], grant_type="refresh_token",
                                 refresh_token=session["refresh_token"])
                 if token is None:
