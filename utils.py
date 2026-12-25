@@ -1,5 +1,4 @@
 import os
-import sys
 import time
 
 # --------------------------------------------------------------------
@@ -19,6 +18,8 @@ PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip()
 BACKUP_PROVIDER = os.getenv("LLM_BACKUP_PROVIDER", "auto").strip()
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "20000"))
 TOOL_CHOICE = os.getenv("TOOL_CHOICE", "required")
+OPENROUTER = "openrouter.ai" in BASE_URL  # own endpoint: user configures tool_choice, no automatic switch
+TOOL_CHOICE_BY_MODEL = {}  # model -> "required"/"auto" from the OpenRouter endpoints spec, read once per model per run
 
 def create_client(session_id):
     import openai  # imported here, not at module level: the per-call tool/channel/transformation workers never need it
@@ -43,10 +44,13 @@ def is_refusal(response):
     return not (getattr(message, "content", None) or getattr(message, "tool_calls", None))
 
 def _with_provider(kwargs, provider):
-    if provider in ("", "auto"):
-        return kwargs
     extra_body = dict(kwargs.get("extra_body") or {})
-    extra_body["provider"] = {"only": [provider], "allow_fallbacks": False}
+    if provider not in ("", "auto"):
+        extra_body["provider"] = {"only": [provider], "allow_fallbacks": False}
+    elif OPENROUTER and kwargs.get("tool_choice") == "required":
+        extra_body["provider"] = {"require_parameters": True}  # route only to endpoints that support required
+    else:
+        return kwargs
     return dict(kwargs, extra_body=extra_body)
 
 def _merge_item(item, delta, concatenated):
@@ -122,43 +126,38 @@ def _stream_completion(client, **kwargs):
     completion["first_token_seconds"] = first_token_delay[0]
     return ChatCompletion.construct(**completion)
 
-def _stream_with_tool_choice_toggle(client, model, provider, kwargs):
-    """One request; if the provider rejects tool_choice (400 naming tool_choice + a rejection phrase),
-       switch global TOOL_CHOICE required -> auto (one way)
-       and re-raise (loop shows failure, next step uses new value)."""
-    try:
-        return _stream_completion(client, model=model, **_with_provider(kwargs, provider))
-    except Exception as error:
-        msg = str(error).lower().replace("\\", "")  # includes metadata.raw / previous_errors; drop JSON escapes
-        if (getattr(error, "status_code", None) != 400 or 
-            kwargs["tool_choice"] != "required" or 
-            "tool_choice" not in msg or 
-            not any(m in msg for m in ("not supported", "unsupported", "does not support", "only support", '"any"', "must either be"))):
-            raise
-        global TOOL_CHOICE
-        kwargs["tool_choice"] = TOOL_CHOICE = "auto"  # one way only; TUI toggle shows it, next loop step uses it
-        tui = sys.modules.get("tui")  # same lookup tui.py uses for utils; no import, works without TUI
-        if tui is not None:
-            tui.warning("TOOLS", "Tool choice → auto (provider rejected tool_choice=required)")
-        raise
+def _tool_choice(client, model, provider):
+    """OpenRouter + provider auto + TOOL_CHOICE required: read the model's endpoints once per run (main: first call, backup: first use).
+       required if at least one endpoint has supports_tool_choice.required and lists tool_choice in supported_parameters (require_parameters routes there), else auto. No fallback: spec is trusted."""
+    if not OPENROUTER or provider not in ("", "auto") or TOOL_CHOICE != "required":
+        return TOOL_CHOICE
+    if model not in TOOL_CHOICE_BY_MODEL:
+        try:
+            endpoints = client.get(f"/models/{model}/endpoints", cast_to=object)["data"]["endpoints"]
+            TOOL_CHOICE_BY_MODEL[model] = "required" if any((e.get("supports_tool_choice") or {}).get("required") and "tool_choice" in (e.get("supported_parameters") or []) for e in endpoints) else "auto"
+        except Exception:
+            TOOL_CHOICE_BY_MODEL[model] = TOOL_CHOICE  # spec not readable (unknown model, network): keep TOOL_CHOICE, no re-check
+    return TOOL_CHOICE_BY_MODEL[model]
 
 def chat_completion(client, model=None, backup_model=None, **kwargs):
     """Returns (response, used_model). Primary first, backup if no message returned."""
     model = MODEL if model is None else model
     backup_model = BACKUP_MODEL if backup_model is None else backup_model
     kwargs.setdefault("max_tokens", MAX_TOKENS)
-    kwargs.setdefault("tool_choice", TOOL_CHOICE)
     kwargs.setdefault("extra_body", {"enable_thinking": True})
     use_backup = bool(backup_model) and backup_model != model
+    main_kwargs = dict(kwargs, tool_choice=_tool_choice(client, model, PROVIDER))
+    error = None
     try:
-        response = _stream_with_tool_choice_toggle(client, model, PROVIDER, kwargs)
+        response = _stream_completion(client, model=model, **_with_provider(main_kwargs, PROVIDER))
         if not use_backup or not is_refusal(response):
             return response, model
-    except Exception as error:
+    except Exception as main_error:
         if not use_backup:
             raise
-        try:
-            return _stream_with_tool_choice_toggle(client, backup_model, BACKUP_PROVIDER, kwargs), backup_model
-        except Exception:
-            raise error
-    return _stream_with_tool_choice_toggle(client, backup_model, BACKUP_PROVIDER, kwargs), backup_model
+        error = main_error
+    backup_kwargs = dict(kwargs, tool_choice=_tool_choice(client, backup_model, BACKUP_PROVIDER))  # backup spec read only when backup is first used
+    try:
+        return _stream_completion(client, model=backup_model, **_with_provider(backup_kwargs, BACKUP_PROVIDER)), backup_model
+    except Exception as backup_error:
+        raise error or backup_error  # main crashed: main's error; main returned no usable message: backup's error

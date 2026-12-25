@@ -256,23 +256,8 @@ def _tool_choice_label():
     llm = sys.modules.get("utils")
     if llm is None or not hasattr(llm, "TOOL_CHOICE"):
         return ""
-    return f"TOOLS {llm.TOOL_CHOICE}" + (" ▴" if _TOOL_MENU else " ▾")
-
-
-_TOOL_CHOICES = ["required", "auto"]
-_TOOL_MENU = False
-
-
-def _set_tool_choice(choice):
-    llm = sys.modules.get("utils")
-    if llm is None or not hasattr(llm, "TOOL_CHOICE") or llm.TOOL_CHOICE == choice:
-        return
-    llm.TOOL_CHOICE = choice
-    _rows_append((_time_label(), "SYSTEM", f"Tool choice → {llm.TOOL_CHOICE}", "cyan", False, 0, None))
-
-
-def _tool_menu_width():
-    return max(len(o) for o in _TOOL_CHOICES) + 6
+    # Read-only: what the current model gets (utils.TOOL_CHOICE_BY_MODEL, filled on first call), else TOOL_CHOICE.
+    return "TOOLS " + getattr(llm, "TOOL_CHOICE_BY_MODEL", {}).get(getattr(llm, "MODEL", None), llm.TOOL_CHOICE)
 
 
 def _header_controls(limit):
@@ -283,9 +268,9 @@ def _header_controls(limit):
     label = _tool_choice_label()
     if not label:
         return session_x, None, "", _take_width(model + arrow, max(5, limit - 27))
-    # Reserve the larger toggle label so switching auto/required does not
+    # Reserve the longer label so a change auto/required does not
     # move the model or cause other header elements to overlap.
-    slot = max(_disp_width(label), _disp_width("TOOLS required ▾"))
+    slot = max(_disp_width(label), _disp_width("TOOLS required"))
     if 2 + _disp_width(model + arrow) + 2 + slot + 2 > session_x:
         session_x = None
     edge = session_x - 2 if session_x is not None else limit
@@ -669,6 +654,8 @@ def _init_curses():
         _SCREEN = curses.initscr()
         curses.noecho()
         curses.cbreak()
+        # nonl: Enter arrives as "\r" and Ctrl+J as "\n", so Ctrl+J can insert a newline.
+        curses.nonl()
         _SCREEN.keypad(True)
         _SCREEN.nodelay(True)
         try:
@@ -817,6 +804,19 @@ def _sgr_prefix_follows():
     return False
 
 
+def _enter_follows():
+    """After a raw ESC: consume Enter if it follows (Alt+Enter = ESC CR); else push back."""
+    ch = _mouse_getch(time.monotonic() + 0.01)
+    if ch in ("\r", "\n"):
+        return True
+    if ch is not None:
+        try:
+            curses.unget_wch(ch)
+        except curses.error:
+            pass
+    return False
+
+
 def _read_sgr_mouse():
     """Read the rest of an SGR report ("b;x;yM" / "b;x;ym") after KEY_MOUSE.
 
@@ -918,6 +918,8 @@ def _input_loop():
                 try:
                     if key == "\x1b" and _sgr_prefix_follows():
                         key = curses.KEY_MOUSE
+                    elif key == "\x1b" and _enter_follows():
+                        key = "\n"  # Alt+Enter: newline, like Ctrl+J
                     if key == curses.KEY_MOUSE:
                         event = _read_sgr_mouse()
                         if event is None:
@@ -1019,20 +1021,10 @@ def _handle_mouse(event=None):
     height, width = _SCREEN.getmaxyx()
     if height < 9 or width < 38:
         return
-    global _MODEL_MENU, _TOOL_MENU
+    global _MODEL_MENU
     _m_click = bool(buttons & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED))
     limit = min(width - 1, _MAX_WIDTH)
-    _session_x, tool_x, tool_label, model_label = _header_controls(limit)
-    if _m_click and y == 1 and tool_x is not None and tool_x <= x < tool_x + _disp_width(tool_label):
-        _MODEL_MENU = False
-        _TOOL_MENU = not _TOOL_MENU
-        return
-    if _TOOL_MENU and _m_click:
-        idx = y - 3
-        if tool_x is not None and 0 <= idx < len(_TOOL_CHOICES) and tool_x <= x < tool_x + _tool_menu_width():
-            _set_tool_choice(_TOOL_CHOICES[idx])
-        _TOOL_MENU = False
-        return
+    _session_x, _tool_x, _tool_label, model_label = _header_controls(limit)
     if not _model_menu_enabled():
         _MODEL_MENU = False
     if _MODEL_MENU and _m_click:
@@ -1045,7 +1037,6 @@ def _handle_mouse(event=None):
         return
     if _m_click and y == 1 and 2 <= x < 2 + _disp_width(model_label) and _model_menu_enabled():
         _MODEL_MENU = True
-        _TOOL_MENU = False
         return
     layout = _pin_layout(limit)
     left_width = layout[0] if layout else limit
@@ -1229,13 +1220,16 @@ def _handle_key(key):
     if key == curses.KEY_MOUSE:
         _handle_mouse()
         return
-    global _MODEL_MENU, _TOOL_MENU
-    if (_MODEL_MENU or _TOOL_MENU) and key == "\x1b":
+    global _MODEL_MENU
+    if _MODEL_MENU and key == "\x1b":
         _MODEL_MENU = False
-        _TOOL_MENU = False
         return
-    if isinstance(key, str):
-        if key in ("\n", "\r"):
+    if key == "\n":  # Ctrl+J or Alt+Enter: newline in the composer
+        _COMPOSER = _COMPOSER[:_CURSOR] + "\n" + _COMPOSER[_CURSOR:]
+        _CURSOR += 1
+        return
+    if isinstance(key, str) or key == curses.KEY_ENTER:
+        if key in ("\r", curses.KEY_ENTER):
             message = _COMPOSER.strip()
             if message:
                 _INPUT_QUEUE.put(message)
@@ -1641,7 +1635,8 @@ def _render():
     # Horizontal scrolling keeps the insertion cursor visible.
     while sum(_cw(c) for c in _COMPOSER[start:_CURSOR]) > composer_width - 1:
         start += 1
-    shown = _take_width(_COMPOSER[start:], composer_width)
+    # Newlines are shown as ↵ (one cell, same width _cw gives "\n").
+    shown = _take_width(_COMPOSER[start:].replace("\n", "↵"), composer_width)
     _put(height-2, 5, shown, _attr("yellow", True), composer_width)
     if not _COMPOSER:
         _put(height-2, 5, "Type while Iter runs…", _attr("muted"), composer_width)
@@ -1660,15 +1655,6 @@ def _render():
             mark = "●" if o == _MODEL else " "
             _put(3 + i, 2, "│" + f" {mark} {o}".ljust(w - 2)[:w - 2] + "│", _attr("light", o == _MODEL), w)
         _put(3 + len(opts), 2, "└" + "─" * (w - 2) + "┘", _attr("muted"), w)
-    if _TOOL_MENU and tool_x is not None:
-        llm = sys.modules.get("utils")
-        cur = getattr(llm, "TOOL_CHOICE", None)
-        w = _tool_menu_width()
-        _put(2, tool_x, "┌" + "─" * (w - 2) + "┐", _attr("muted"), w)
-        for i, o in enumerate(_TOOL_CHOICES):
-            mark = "●" if o == cur else " "
-            _put(3 + i, tool_x, "│" + f" {mark} {o}".ljust(w - 2)[:w - 2] + "│", _attr("light", o == cur), w)
-        _put(3 + len(_TOOL_CHOICES), tool_x, "└" + "─" * (w - 2) + "┘", _attr("muted"), w)
     try:
         _SCREEN.move(height-2, min(cursor_x, limit - 1))
     except curses.error:
