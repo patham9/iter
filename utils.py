@@ -18,6 +18,8 @@ PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip()
 BACKUP_PROVIDER = os.getenv("LLM_BACKUP_PROVIDER", "auto").strip()
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "20000"))
 TOOL_CHOICE = os.getenv("TOOL_CHOICE", "required")
+OPENROUTER = "openrouter.ai" in BASE_URL  # own endpoint: user configures tool_choice, no automatic switch
+TOOL_CHOICE_BY_MODEL = {}  # model -> "required"/"auto" from the OpenRouter endpoints spec, read once per model per run (failed reads are not stored)
 
 def create_client(session_id):
     import openai  # imported here, not at module level: the per-call tool/channel/transformation workers never need it
@@ -42,10 +44,13 @@ def is_refusal(response):
     return not (getattr(message, "content", None) or getattr(message, "tool_calls", None))
 
 def _with_provider(kwargs, provider):
-    if provider in ("", "auto"):
-        return kwargs
     extra_body = dict(kwargs.get("extra_body") or {})
-    extra_body["provider"] = {"only": [provider], "allow_fallbacks": False}
+    if provider not in ("", "auto"):
+        extra_body["provider"] = {"only": [provider], "allow_fallbacks": False}
+    elif OPENROUTER and kwargs.get("tool_choice") == "required":
+        extra_body["provider"] = {"require_parameters": True}  # route only to endpoints that support required
+    else:
+        return kwargs
     return dict(kwargs, extra_body=extra_body)
 
 def _merge_item(item, delta, concatenated):
@@ -67,16 +72,16 @@ def _stream_completion(client, **kwargs):
     tokens is never cut off."""
     import threading, httpx
     from openai.types.chat import ChatCompletion
-    started = time.monotonic()
+    started_at = time.monotonic()
     # the read timeout bounds the wait for the response headers; the watchdog below handles the stream itself
     stream = client.chat.completions.create(stream=True, stream_options={"include_usage": True},
                                             timeout=httpx.Timeout(LLM_TIMEOUT, read=LLM_FIRST_TOKEN_TIMEOUT), **kwargs)
-    first_token, last_chunk, stalled, done = [None], [started], [None], threading.Event()
+    first_token_delay, last_chunk_at, stalled, done = [None], [started_at], [None], threading.Event()
     def watchdog():
         while not done.wait(0.5):
-            if first_token[0] is None and time.monotonic() - started > LLM_FIRST_TOKEN_TIMEOUT:
+            if first_token_delay[0] is None and time.monotonic() - started_at > LLM_FIRST_TOKEN_TIMEOUT:
                 stalled[0] = f"no first token within {LLM_FIRST_TOKEN_TIMEOUT:.0f}s"
-            elif first_token[0] is not None and time.monotonic() - last_chunk[0] > LLM_STALL_TIMEOUT:
+            elif first_token_delay[0] is not None and time.monotonic() - last_chunk_at[0] > LLM_STALL_TIMEOUT:
                 stalled[0] = f"no new chunk for {LLM_STALL_TIMEOUT:.0f}s"
             if stalled[0]:
                 stream.close()  # makes the blocked chunk read in the main thread fail
@@ -87,15 +92,15 @@ def _stream_completion(client, **kwargs):
     finish_reason = None
     try:
         for chunk in stream:
-            last_chunk[0] = time.monotonic()
+            last_chunk_at[0] = time.monotonic()
             completion.update(id=chunk.id or completion["id"], created=chunk.created or completion["created"], model=chunk.model or completion["model"])
             if chunk.usage is not None:
                 completion["usage"] = chunk.usage.model_dump()
             for choice in chunk.choices or []:
                 finish_reason = choice.finish_reason or finish_reason
                 delta = (choice.delta.model_dump() if choice.delta is not None else {})
-                if first_token[0] is None and any(delta.get(key) for key in ("content", "reasoning", "reasoning_content", "refusal", "tool_calls", "reasoning_details")):
-                    first_token[0] = last_chunk[0] - started  # role-only/empty chunks do not count as a token
+                if first_token_delay[0] is None and any(delta.get(key) for key in ("content", "reasoning", "reasoning_content", "refusal", "tool_calls", "reasoning_details")):
+                    first_token_delay[0] = last_chunk_at[0] - started_at  # role-only/empty chunks do not count as a token
                 for key in ("content", "reasoning", "reasoning_content", "refusal"):
                     if isinstance(delta.get(key), str):
                         message[key] = message.get(key, "") + delta[key]
@@ -118,26 +123,42 @@ def _stream_completion(client, **kwargs):
     if finish_reason is None or finish_reason == "error":
         raise RuntimeError(f"LLM stream ended without a valid finish_reason ({finish_reason})")
     completion["choices"] = [{"index": 0, "message": message, "finish_reason": finish_reason}]
-    completion["first_token_seconds"] = first_token[0]
+    completion["first_token_seconds"] = first_token_delay[0]
     return ChatCompletion.construct(**completion)
+
+def _tool_choice(client, model, provider):
+    """OpenRouter + provider auto + TOOL_CHOICE required: read the model's endpoints once per run (main: first call, backup: first use).
+       required if at least one endpoint has supports_tool_choice.required and lists tool_choice in supported_parameters (require_parameters routes there), else auto. No fallback: spec is trusted.
+       Spec not readable (unknown model, network): TOOL_CHOICE for this call only, nothing stored, read again on the next call."""
+    if not OPENROUTER or provider not in ("", "auto") or TOOL_CHOICE != "required":
+        return TOOL_CHOICE
+    if model not in TOOL_CHOICE_BY_MODEL:
+        try:
+            endpoints = client.get(f"/models/{model}/endpoints", cast_to=object)["data"]["endpoints"]
+            TOOL_CHOICE_BY_MODEL[model] = "required" if any((e.get("supports_tool_choice") or {}).get("required") and "tool_choice" in (e.get("supported_parameters") or []) for e in endpoints) else "auto"
+        except Exception:
+            return TOOL_CHOICE  # spec not readable (unknown model, network): TOOL_CHOICE this call, re-check next call
+    return TOOL_CHOICE_BY_MODEL[model]
 
 def chat_completion(client, model=None, backup_model=None, **kwargs):
     """Returns (response, used_model). Primary first, backup if no message returned."""
     model = MODEL if model is None else model
     backup_model = BACKUP_MODEL if backup_model is None else backup_model
     kwargs.setdefault("max_tokens", MAX_TOKENS)
-    kwargs.setdefault("tool_choice", TOOL_CHOICE)
     kwargs.setdefault("extra_body", {"enable_thinking": True})
     use_backup = bool(backup_model) and backup_model != model
+    main_kwargs = dict(kwargs, tool_choice=_tool_choice(client, model, PROVIDER))
+    error = None
     try:
-        response = _stream_completion(client, model=model, **_with_provider(kwargs, PROVIDER))
+        response = _stream_completion(client, model=model, **_with_provider(main_kwargs, PROVIDER))
         if not use_backup or not is_refusal(response):
             return response, model
-    except Exception as error:
+    except Exception as main_error:
         if not use_backup:
             raise
-        try:
-            return _stream_completion(client, model=backup_model, **_with_provider(kwargs, BACKUP_PROVIDER)), backup_model
-        except Exception:
-            raise error
-    return _stream_completion(client, model=backup_model, **_with_provider(kwargs, BACKUP_PROVIDER)), backup_model
+        error = main_error
+    backup_kwargs = dict(kwargs, tool_choice=_tool_choice(client, backup_model, BACKUP_PROVIDER))  # backup spec read only when backup is first used
+    try:
+        return _stream_completion(client, model=backup_model, **_with_provider(backup_kwargs, BACKUP_PROVIDER)), backup_model
+    except Exception as backup_error:
+        raise error or backup_error  # main crashed: main's error; main returned no usable message: backup's error

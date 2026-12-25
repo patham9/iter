@@ -17,7 +17,7 @@ def _exists(path):
 
 
 MAX_LINES = int(os.getenv("TRANSCRIPT_LOG_NUM_LINES", "10"))
-DESCRIPTION = "Maintains transcript of textual communication messages only (last " + str(MAX_LINES) + ", shown by append_last_transcript_lines)."
+DESCRIPTION = "Maintains transcript of textual communication messages only (last " + str(MAX_LINES) + ", shown by transcript_to_context)."
 ROOT = Path(__file__).resolve().parent.parent
 LOG_PATH = str(ROOT / "transcript.txt")
 STATE_PATH = str(ROOT / ".transcript_state")
@@ -71,9 +71,10 @@ def transform(messages, tools):
         for msg in messages:
             if isinstance(msg, dict) and msg.get("role") == "tool":
                 timestamp = _step_timestamp(msg.get("content", ""))
-                if timestamp and msg.get("tool_call_id"):
-                    tool_times[msg.get("tool_call_id")] = timestamp
-                tool_results[msg.get("tool_call_id")] = str(msg.get("content", ""))
+                if tool_id := msg.get("tool_call_id"):
+                    if timestamp:
+                        tool_times[tool_id] = timestamp
+                    tool_results[tool_id] = str(msg.get("content", ""))
 
         for msg in messages:
             if not isinstance(msg, dict):
