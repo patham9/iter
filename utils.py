@@ -19,7 +19,7 @@ BACKUP_PROVIDER = os.getenv("LLM_BACKUP_PROVIDER", "auto").strip()
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "20000"))
 TOOL_CHOICE = os.getenv("TOOL_CHOICE", "required")
 OPENROUTER = "openrouter.ai" in BASE_URL  # own endpoint: user configures tool_choice, no automatic switch
-TOOL_CHOICE_BY_MODEL = {}  # model -> "required"/"auto" from the OpenRouter endpoints spec, read once per model per run
+TOOL_CHOICE_BY_MODEL = {}  # model -> "required"/"auto" from the OpenRouter endpoints spec, read once per model per run (failed reads are not stored)
 
 def create_client(session_id):
     import openai  # imported here, not at module level: the per-call tool/channel/transformation workers never need it
@@ -128,7 +128,8 @@ def _stream_completion(client, **kwargs):
 
 def _tool_choice(client, model, provider):
     """OpenRouter + provider auto + TOOL_CHOICE required: read the model's endpoints once per run (main: first call, backup: first use).
-       required if at least one endpoint has supports_tool_choice.required and lists tool_choice in supported_parameters (require_parameters routes there), else auto. No fallback: spec is trusted."""
+       required if at least one endpoint has supports_tool_choice.required and lists tool_choice in supported_parameters (require_parameters routes there), else auto. No fallback: spec is trusted.
+       Spec not readable (unknown model, network): TOOL_CHOICE for this call only, nothing stored, read again on the next call."""
     if not OPENROUTER or provider not in ("", "auto") or TOOL_CHOICE != "required":
         return TOOL_CHOICE
     if model not in TOOL_CHOICE_BY_MODEL:
@@ -136,7 +137,7 @@ def _tool_choice(client, model, provider):
             endpoints = client.get(f"/models/{model}/endpoints", cast_to=object)["data"]["endpoints"]
             TOOL_CHOICE_BY_MODEL[model] = "required" if any((e.get("supports_tool_choice") or {}).get("required") and "tool_choice" in (e.get("supported_parameters") or []) for e in endpoints) else "auto"
         except Exception:
-            TOOL_CHOICE_BY_MODEL[model] = TOOL_CHOICE  # spec not readable (unknown model, network): keep TOOL_CHOICE, no re-check
+            return TOOL_CHOICE  # spec not readable (unknown model, network): TOOL_CHOICE this call, re-check next call
     return TOOL_CHOICE_BY_MODEL[model]
 
 def chat_completion(client, model=None, backup_model=None, **kwargs):
