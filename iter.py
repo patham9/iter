@@ -1,8 +1,10 @@
+import sys
+if not getattr(sys.flags, "safe_path", False):
+    sys.path.append(sys.path.pop(0))
 import datetime
 import inspect
 import json
 import os
-import sys
 import time
 import importlib.util
 import signal
