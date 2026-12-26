@@ -402,6 +402,7 @@ while True:
                 tui.retry("No tool call returned; requesting one")
                 retry_message = [{"role": "user", "content": f"[YOUR PREVIOUS RESPONSE CONTAINED NO TOOL CALL AND WAS NOT DELIVERED. CALL AT LEAST ONE TOOL NOW. IF YOU INTENDED THIS CONTENT AS COMMUNICATION, USE send: {message.content!r}]"}]
         experience += [{key: value for key, value in message.model_dump(exclude_none=True).items() if KEEP_REASONING_IN_EPISODE or key not in ("reasoning", "reasoning_details", "reasoning_content")}]
+        called_nop = False
         for tool_call in message.tool_calls:
             tool_name = tool_call.function.name
             failed = False
@@ -426,6 +427,8 @@ while True:
                 except Exception as error:
                     ret = f"Tool execution failed: {type(error).__name__}: {error}"
                     failed = True
+            if tool_name == "nop" and not failed:
+                called_nop = True
             ret = str(ret)
             if len(ret) > MAX_TOOL_OUTPUT_CHARS:
                 ret = ret[:MAX_TOOL_OUTPUT_CHARS] + " [TRUNCATED]"
@@ -434,7 +437,6 @@ while True:
         history_checkpoint = len(experience) #tool calls succeeded, even on later exception we won't unroll them
         save_experience(experience)
         autonomous_steps = 0 if user_task else autonomous_steps + 1
-        called_nop = any(call.function.name == "nop" for call in message.tool_calls)
         if called_nop:
             new_burst, autonomous_steps = True, 0
             pending_event_append = slow_wait_for_input(experience, channel_errors)
