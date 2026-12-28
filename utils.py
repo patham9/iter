@@ -112,7 +112,16 @@ def _stream_completion(client, **kwargs):
     if stalled[0]:
         raise TimeoutError("LLM stream stalled: " + stalled[0])
     if tool_calls:
-        message["tool_calls"] = [dict(call, type=call.get("type", "function"), function=dict({"name": "", "arguments": ""}, **call.get("function", {}))) for _, call in sorted(tool_calls.items())]
+        message["tool_calls"] = []
+        for _, call in sorted(tool_calls.items()):
+            call.setdefault("type", "function")
+            function = call.setdefault("function", {})
+            function.setdefault("name", "")
+            # Some providers send "" for nop. Check before filling in missing arguments.
+            if finish_reason == "tool_calls" and function["name"] == "nop" and function.get("arguments") == "":
+                function["arguments"] = "{}"
+            function.setdefault("arguments", "")
+            message["tool_calls"].append(call)
     if reasoning_details:
         message["reasoning_details"] = [detail for _, detail in sorted(reasoning_details.items())]
     if finish_reason is None or finish_reason == "error":
