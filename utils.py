@@ -20,6 +20,7 @@ MAX_TOKENS = int(os.getenv("MAX_TOKENS", "20000"))
 TOOL_CHOICE = os.getenv("TOOL_CHOICE", "required")
 OPENROUTER = "openrouter.ai" in BASE_URL  # own endpoint: user configures tool_choice, no automatic switch
 TOOL_CHOICE_BY_MODEL = {}  # model -> "required"/"auto" from the OpenRouter endpoints spec, read once per model per run (failed reads are not stored)
+REQUIRED_PROVIDERS_BY_MODEL = {}
 
 def create_client(session_id):
     import openai  # imported here, not at module level: the per-call tool/channel/transformation workers never need it
@@ -43,12 +44,15 @@ def is_refusal(response):
         return True
     return not (getattr(message, "content", None) or getattr(message, "tool_calls", None))
 
-def _with_provider(kwargs, provider):
+def _with_provider(kwargs, provider, model):
     extra_body = dict(kwargs.get("extra_body") or {})
     if provider not in ("", "auto"):
         extra_body["provider"] = {"only": [provider], "allow_fallbacks": False}
     elif OPENROUTER and kwargs.get("tool_choice") == "required":
-        extra_body["provider"] = {"require_parameters": True}  # route only to endpoints that support required
+        extra_body["provider"] = {"require_parameters": True}
+        providers = REQUIRED_PROVIDERS_BY_MODEL.get(model)
+        if providers:
+            extra_body["provider"]["only"] = providers
     else:
         return kwargs
     return dict(kwargs, extra_body=extra_body)
@@ -128,14 +132,21 @@ def _stream_completion(client, **kwargs):
 
 def _tool_choice(client, model, provider):
     """OpenRouter + provider auto + TOOL_CHOICE required: read the model's endpoints once per run (main: first call, backup: first use).
-       required if at least one endpoint has supports_tool_choice.required and lists tool_choice in supported_parameters (require_parameters routes there), else auto. No fallback: spec is trusted.
+       required with routing restricted to compatible endpoints if any exist, else auto.
        Spec not readable (unknown model, network): TOOL_CHOICE for this call only, nothing stored, read again on the next call."""
     if not OPENROUTER or provider not in ("", "auto") or TOOL_CHOICE != "required":
         return TOOL_CHOICE
     if model not in TOOL_CHOICE_BY_MODEL:
         try:
             endpoints = client.get(f"/models/{model}/endpoints", cast_to=object)["data"]["endpoints"]
-            TOOL_CHOICE_BY_MODEL[model] = "required" if any((e.get("supports_tool_choice") or {}).get("required") and "tool_choice" in (e.get("supported_parameters") or []) for e in endpoints) else "auto"
+            providers = sorted({
+                e["tag"] for e in endpoints
+                if e.get("tag")
+                and (e.get("supports_tool_choice") or {}).get("required")
+                and "tool_choice" in (e.get("supported_parameters") or [])
+            })
+            REQUIRED_PROVIDERS_BY_MODEL[model] = providers
+            TOOL_CHOICE_BY_MODEL[model] = "required" if providers else "auto"
         except Exception:
             return TOOL_CHOICE  # spec not readable (unknown model, network): TOOL_CHOICE this call, re-check next call
     return TOOL_CHOICE_BY_MODEL[model]
@@ -150,7 +161,7 @@ def chat_completion(client, model=None, backup_model=None, **kwargs):
     main_kwargs = dict(kwargs, tool_choice=_tool_choice(client, model, PROVIDER))
     error = None
     try:
-        response = _stream_completion(client, model=model, **_with_provider(main_kwargs, PROVIDER))
+        response = _stream_completion(client, model=model, **_with_provider(main_kwargs, PROVIDER, model))
         if not use_backup or not is_refusal(response):
             return response, model
     except Exception as main_error:
@@ -159,6 +170,6 @@ def chat_completion(client, model=None, backup_model=None, **kwargs):
         error = main_error
     backup_kwargs = dict(kwargs, tool_choice=_tool_choice(client, backup_model, BACKUP_PROVIDER))  # backup spec read only when backup is first used
     try:
-        return _stream_completion(client, model=backup_model, **_with_provider(backup_kwargs, BACKUP_PROVIDER)), backup_model
+        return _stream_completion(client, model=backup_model, **_with_provider(backup_kwargs, BACKUP_PROVIDER, backup_model)), backup_model
     except Exception as backup_error:
         raise error or backup_error  # main crashed: main's error; main returned no usable message: backup's error
