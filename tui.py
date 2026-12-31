@@ -254,8 +254,11 @@ def _tool_choice_label():
     llm = sys.modules.get("utils")
     if llm is None or not hasattr(llm, "TOOL_CHOICE"):
         return ""
-    # Read-only: what the current model gets (utils.TOOL_CHOICE_BY_MODEL, filled on first call), else TOOL_CHOICE.
-    return "TOOLS " + getattr(llm, "TOOL_CHOICE_BY_MODEL", {}).get(getattr(llm, "MODEL", None), llm.TOOL_CHOICE)
+    # A previous backup lookup may have cached a different mode for this model.
+    choice = llm.TOOL_CHOICE
+    if choice == "required" and getattr(llm, "PROVIDER", "auto") in ("", "auto"):
+        choice = getattr(llm, "TOOL_CHOICE_BY_MODEL", {}).get(getattr(llm, "MODEL", None), choice)
+    return "TOOLS " + choice
 
 
 def _header_controls(limit):

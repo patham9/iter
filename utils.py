@@ -19,6 +19,7 @@ PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip()
 BACKUP_PROVIDER = os.getenv("LLM_BACKUP_PROVIDER", "auto").strip()
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "20000"))
 TOOL_CHOICE = os.getenv("TOOL_CHOICE", "required")
+BACKUP_TOOL_CHOICE = os.getenv("LLM_BACKUP_TOOL_CHOICE", TOOL_CHOICE)
 OPENROUTER = "openrouter.ai" in BASE_URL  # own endpoint: user configures tool_choice, no automatic switch
 TOOL_CHOICE_BY_MODEL = {}  # model -> "required"/"auto" from the OpenRouter endpoints spec, read once per model per run (failed reads are not stored)
 REQUIRED_PROVIDERS_BY_MODEL = {}
@@ -45,9 +46,9 @@ def is_refusal(response):
         return True
     return not (getattr(message, "content", None) or getattr(message, "tool_calls", None))
 
-def _request_kwargs(client, kwargs, provider, model):
+def _request_kwargs(client, kwargs, provider, model, choice):
     if "tool_choice" not in kwargs:
-        kwargs = dict(kwargs, tool_choice=_tool_choice(client, model, provider))
+        kwargs = dict(kwargs, tool_choice=_tool_choice(client, model, provider, choice))
     extra_body = dict(kwargs.get("extra_body") or {})
     if provider not in ("", "auto"):
         extra_body["provider"] = {"only": [provider], "allow_fallbacks": False}
@@ -133,12 +134,12 @@ def _stream_completion(client, **kwargs):
     completion["first_token_seconds"] = first_token_delay[0]
     return ChatCompletion.construct(**completion)
 
-def _tool_choice(client, model, provider):
-    """OpenRouter + provider auto + TOOL_CHOICE required: read the model's endpoints once per run (main: first call, backup: first use).
+def _tool_choice(client, model, provider, choice):
+    """OpenRouter + provider auto + configured choice required: read the model's endpoints once per run (main: first call, backup: first use).
        required with routing restricted to compatible endpoints if available. Use auto only on explicit rejection by all endpoints.
-       Spec not readable (unknown model, network): TOOL_CHOICE for this call only, nothing stored, read again on the next call."""
-    if not OPENROUTER or provider not in ("", "auto") or TOOL_CHOICE != "required":
-        return TOOL_CHOICE
+       Spec not readable (unknown model, network): keep the configured choice for this call, nothing stored, read again on the next call."""
+    if not OPENROUTER or provider not in ("", "auto") or choice != "required":
+        return choice
     if model not in TOOL_CHOICE_BY_MODEL:
         try:
             endpoints = client.get(f"/models/{model}/endpoints", cast_to=object, timeout=LLM_ENDPOINT_TIMEOUT)["data"]["endpoints"]
@@ -154,11 +155,11 @@ def _tool_choice(client, model, provider):
                 else:
                     unknown = True
             if not providers and unknown:
-                return TOOL_CHOICE  # incomplete metadata, retry discovery next time
+                return choice  # incomplete metadata, retry discovery next time
             REQUIRED_PROVIDERS_BY_MODEL[model] = sorted(providers)
             TOOL_CHOICE_BY_MODEL[model] = "required" if providers else "auto"
         except Exception:
-            return TOOL_CHOICE  # spec not readable (unknown model, network): TOOL_CHOICE this call, re-check next call
+            return choice  # spec not readable (unknown model, network): TOOL_CHOICE this call, re-check next call
     return TOOL_CHOICE_BY_MODEL[model]
 
 def chat_completion(client, model=None, backup_model=None, **kwargs):
@@ -170,7 +171,8 @@ def chat_completion(client, model=None, backup_model=None, **kwargs):
     use_backup = bool(backup_model) and backup_model != model
     error = None
     try:
-        response = _stream_completion(client, model=model, **_request_kwargs(client, kwargs, PROVIDER, model))
+        main_kwargs = _request_kwargs(client, kwargs, PROVIDER, model, TOOL_CHOICE)
+        response = _stream_completion(client, model=model, **main_kwargs)
         if not use_backup or not is_refusal(response):
             return response, model
     except Exception as main_error:
@@ -178,6 +180,7 @@ def chat_completion(client, model=None, backup_model=None, **kwargs):
             raise
         error = main_error
     try:
-        return _stream_completion(client, model=backup_model, **_request_kwargs(client, kwargs, BACKUP_PROVIDER, backup_model)), backup_model
+        backup_kwargs = _request_kwargs(client, kwargs, BACKUP_PROVIDER, backup_model, BACKUP_TOOL_CHOICE)
+        return _stream_completion(client, model=backup_model, **backup_kwargs), backup_model
     except Exception as backup_error:
         raise error or backup_error  # main crashed: main's error; main returned no usable message: backup's error
