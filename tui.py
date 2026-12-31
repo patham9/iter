@@ -231,13 +231,11 @@ _MODEL_MENU = False
 
 
 def _model_menu_enabled():
-    """Model menu only on OpenRouter and only if the configured model is in the list."""
+    """Model menu only on OpenRouter."""
     llm = sys.modules.get("utils")
     if llm is None or not hasattr(llm, "MODEL"):
         return False
-    if "openrouter.ai" not in str(getattr(llm, "BASE_URL", "")):
-        return False
-    return str(llm.MODEL) in _MODEL_CHOICES
+    return "openrouter.ai" in str(getattr(llm, "BASE_URL", ""))
 
 
 def _model_options():
@@ -1715,6 +1713,8 @@ def _phase(phase):
 def header(model, session_id, history_count):
     global _MODEL, _SESSION
     _MODEL, _SESSION = str(model), str(session_id)
+    if _model_menu_enabled() and _MODEL not in _MODEL_CHOICES:
+        _MODEL_CHOICES.append(_MODEL)  # allow switching back to a custom startup model
     with _LOCK:
         _read_pin_file(force=True)
         if _init_curses():

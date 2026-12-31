@@ -9,6 +9,7 @@ import time
 # --------------------------------------------------------------------
 BASE_URL = os.getenv("BASE_URL", "https://openrouter.ai/api/v1")
 API_KEY = os.getenv("AI_API_KEY", "dummy")
+LLM_ENDPOINT_TIMEOUT = float(os.getenv("LLM_ENDPOINT_TIMEOUT", "5"))
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "500"))
 LLM_FIRST_TOKEN_TIMEOUT = float(os.getenv("LLM_FIRST_TOKEN_TIMEOUT", "30"))  # responses are streamed: abort when the first token takes longer
 LLM_STALL_TIMEOUT = float(os.getenv("LLM_STALL_TIMEOUT", "10"))  # and when, after the first token, no new chunk arrives for this long
@@ -44,7 +45,9 @@ def is_refusal(response):
         return True
     return not (getattr(message, "content", None) or getattr(message, "tool_calls", None))
 
-def _with_provider(kwargs, provider, model):
+def _request_kwargs(client, kwargs, provider, model):
+    if "tool_choice" not in kwargs:
+        kwargs = dict(kwargs, tool_choice=_tool_choice(client, model, provider))
     extra_body = dict(kwargs.get("extra_body") or {})
     if provider not in ("", "auto"):
         extra_body["provider"] = {"only": [provider], "allow_fallbacks": False}
@@ -132,20 +135,27 @@ def _stream_completion(client, **kwargs):
 
 def _tool_choice(client, model, provider):
     """OpenRouter + provider auto + TOOL_CHOICE required: read the model's endpoints once per run (main: first call, backup: first use).
-       required with routing restricted to compatible endpoints if any exist, else auto.
+       required with routing restricted to compatible endpoints if available. Use auto only on explicit rejection by all endpoints.
        Spec not readable (unknown model, network): TOOL_CHOICE for this call only, nothing stored, read again on the next call."""
     if not OPENROUTER or provider not in ("", "auto") or TOOL_CHOICE != "required":
         return TOOL_CHOICE
     if model not in TOOL_CHOICE_BY_MODEL:
         try:
-            endpoints = client.get(f"/models/{model}/endpoints", cast_to=object)["data"]["endpoints"]
-            providers = sorted({
-                e["tag"] for e in endpoints
-                if e.get("tag")
-                and (e.get("supports_tool_choice") or {}).get("required")
-                and "tool_choice" in (e.get("supported_parameters") or [])
-            })
-            REQUIRED_PROVIDERS_BY_MODEL[model] = providers
+            endpoints = client.get(f"/models/{model}/endpoints", cast_to=object, timeout=LLM_ENDPOINT_TIMEOUT)["data"]["endpoints"]
+            providers = set()
+            unknown = not endpoints
+            for endpoint in endpoints:
+                required = (endpoint.get("supports_tool_choice") or {}).get("required")
+                if required is False:
+                    continue
+                tag = endpoint.get("tag")
+                if required is True and tag and "tool_choice" in (endpoint.get("supported_parameters") or []):
+                    providers.add(tag)
+                else:
+                    unknown = True
+            if not providers and unknown:
+                return TOOL_CHOICE  # incomplete metadata, retry discovery next time
+            REQUIRED_PROVIDERS_BY_MODEL[model] = sorted(providers)
             TOOL_CHOICE_BY_MODEL[model] = "required" if providers else "auto"
         except Exception:
             return TOOL_CHOICE  # spec not readable (unknown model, network): TOOL_CHOICE this call, re-check next call
@@ -158,18 +168,16 @@ def chat_completion(client, model=None, backup_model=None, **kwargs):
     kwargs.setdefault("max_tokens", MAX_TOKENS)
     kwargs.setdefault("extra_body", {"enable_thinking": True})
     use_backup = bool(backup_model) and backup_model != model
-    main_kwargs = dict(kwargs, tool_choice=_tool_choice(client, model, PROVIDER))
     error = None
     try:
-        response = _stream_completion(client, model=model, **_with_provider(main_kwargs, PROVIDER, model))
+        response = _stream_completion(client, model=model, **_request_kwargs(client, kwargs, PROVIDER, model))
         if not use_backup or not is_refusal(response):
             return response, model
     except Exception as main_error:
         if not use_backup:
             raise
         error = main_error
-    backup_kwargs = dict(kwargs, tool_choice=_tool_choice(client, backup_model, BACKUP_PROVIDER))  # backup spec read only when backup is first used
     try:
-        return _stream_completion(client, model=backup_model, **_with_provider(backup_kwargs, BACKUP_PROVIDER, backup_model)), backup_model
+        return _stream_completion(client, model=backup_model, **_request_kwargs(client, kwargs, BACKUP_PROVIDER, backup_model)), backup_model
     except Exception as backup_error:
         raise error or backup_error  # main crashed: main's error; main returned no usable message: backup's error
