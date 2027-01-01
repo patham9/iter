@@ -48,7 +48,8 @@ Commonly used settings:
 | `LLM_FIRST_TOKEN_TIMEOUT` | `30` | Responses are streamed; abort the request when the first token takes longer than this many seconds |
 | `LLM_STALL_TIMEOUT` | `10` | Abort the request when, after the first token, no new chunk arrives for this many seconds |
 | `MAX_TOKENS` | `20000` | Maximum generated tokens per request |
-| `TOOL_CHOICE` | `required` | Tool selection mode; the terminal UI can toggle between `auto` and `required` by clicking the TOOLS label |
+| `TOOL_CHOICE` | `required` | Primary tool selection mode (`required` or `auto`). The TUI displays the effective mode once resolved. |
+| `LLM_BACKUP_TOOL_CHOICE` | Inherits `TOOL_CHOICE` | Backup tool selection mode. With automatic OpenRouter routing, each model configured as `required` checks endpoint support independently on first use. |
 
 Stop the agent with `Ctrl+C`.
 
