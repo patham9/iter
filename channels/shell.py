@@ -13,7 +13,7 @@ from pathlib import Path
 
 K = int(os.getenv("SHELL_MAX_JOBS", "4"))
 TIMEOUT = int(os.getenv("SHELL_TIMEOUT", "3600"))
-MAXOUT = int(os.getenv("SHELL_MAX_OUTPUT_CHARS", "3000"))
+MAXOUT = int(os.getenv("MAX_TOOL_OUTPUT_CHARS", "100000"))
 if K < 1 or TIMEOUT < 1 or MAXOUT < 2:
     raise ValueError("SHELL_MAX_JOBS and SHELL_TIMEOUT must be positive, SHELL_MAX_OUTPUT_CHARS must be at least 2")
 
