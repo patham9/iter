@@ -36,7 +36,7 @@ INIT_WAIT = float(os.getenv("INIT_WAIT", "10"))
 MAX_TOOLS = int(os.getenv("MAX_TOOLS", "30"))
 MAX_CONTEXT_TRANSFORMATIONS = int(os.getenv("MAX_CONTEXT_TRANSFORMATIONS", "30"))
 MAX_TOOL_DESCRIPTION_CHARS = int(os.getenv("MAX_TOOL_DESCRIPTION_CHARS", "500"))
-DYNAMIC_TIMEOUT = float(os.getenv("DYNAMIC_TIMEOUT", "180"))
+DYNAMIC_TIMEOUT = float(os.getenv("DYNAMIC_TIMEOUT", "185"))
 
 # --------------------------------------------------------------------
 # 1. Dynamic execution:
