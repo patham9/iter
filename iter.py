@@ -32,6 +32,7 @@ SLOW_STEP_DELAY = int(os.getenv("SLOW_STEP_DELAY", "1"))
 ERROR_RECOVERY_TIME = float(os.getenv("ERROR_RECOVERY_TIME", "1"))
 RETURN_VALUE_PRESERVE = int(os.getenv("RETURN_VALUE_PRESERVE", str(MAX_TOOL_OUTPUT_CHARS + 100)))  # + room for the "Step ...: " prefix and " [TRUNCATED]": nothing gets cut
 RETURN_VALUE_PRESERVE_MESSAGES = int(os.getenv("RETURN_VALUE_PRESERVE_MESSAGES", "10"))
+MAX_EXPERIENCE_IMAGE_BYTES = int(os.getenv("MAX_EXPERIENCE_IMAGE_BYTES", "50000000"))
 IMAGE_PRESERVE_MESSAGES = int(os.getenv("IMAGE_PRESERVE_MESSAGES", "10"))
 DEFAULT_DELAY = float(os.getenv("DEFAULT_DELAY", "0"))
 INIT_WAIT = float(os.getenv("INIT_WAIT", "10"))
@@ -200,6 +201,35 @@ def slow_wait_for_input(experience, channel_errors):
             return events, user_task
     return events, False
 
+def limit_images(experience):
+    """Keep the newest images within both the message window and the encoded byte budget."""
+    remaining = MAX_EXPERIENCE_IMAGE_BYTES
+    for age, message in enumerate(reversed(experience)):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for i in reversed(range(len(content))):
+            part = content[i]
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else image
+            if isinstance(url, str):
+                remaining -= len(url) if url.isascii() else len(url.encode("utf-8"))
+            if age >= IMAGE_PRESERVE_MESSAGES or remaining < 0:
+                content[i] = {"type": "text", "text": "[IMAGE TRUNCATED]"}
+
+def experience_chars(message):
+    # Charge the same small placeholder before and after an image expires.
+    content = message.get("content")
+    if isinstance(content, list):
+        message = {**message, "content": [
+            {"type": "text", "text": "[IMAGE TRUNCATED]"}
+            if isinstance(part, dict) and part.get("type") == "image_url" else part
+            for part in content
+        ]}
+    return len(json.dumps(message, ensure_ascii=False))
+
 def save_experience(experience):
     with open("experience.tmp", "w", encoding="utf-8") as file:
         json.dump(experience, file, ensure_ascii=False, indent=2)
@@ -307,19 +337,12 @@ while True:
                     old_message["content"] = old_message.get("content", "")[:RETURN_VALUE_PRESERVE] + " [TRUNCATED]"
                 for key in ("reasoning", "reasoning_details", "reasoning_content"):
                     old_message.pop(key, None)
-            if i < len(experience) - IMAGE_PRESERVE_MESSAGES and old_message.get("role") == "user":
-                content = old_message.get("content")
-                if isinstance(content, list):
-                    old_message["content"] = [
-                        {"type": "text", "text": "[IMAGE TRUNCATED]"}
-                        if isinstance(part, dict) and part.get("type") == "image_url" else part
-                        for part in content
-                    ]
         cleanup_bucket = current_bucket
     if len(experience) >= MAX_EXPERIENCE_SIZE:
         experience = experience[-RETAIN_EXPERIENCE_SIZE:]
         cleanup_bucket = len(experience) // cleanup_interval
-    sizes = [len(json.dumps(message, ensure_ascii=False)) for message in experience]
+    limit_images(experience)
+    sizes = [experience_chars(message) for message in experience]
     total, drop = sum(sizes), 0
     while total > MAX_EXPERIENCE_CHARS and drop < len(experience) - 1:  # kick out oldest messages beyond the character budget
         total, drop = total - sizes[drop], drop + 1
@@ -337,6 +360,7 @@ while True:
             tui.incoming("\n".join(message_text(event) for event in event_append))
             timestamp = "Step " + get_current_time() + ": "
             experience.extend(prefix_message(event, timestamp) for event in event_append)
+            limit_images(experience)
             save_experience(experience)
             pending_event_append = ([], False)
             save_loop_state()
